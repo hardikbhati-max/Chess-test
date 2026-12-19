@@ -39,7 +39,7 @@ ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 MAX_PLAYERS = 8
 MAX_ROOMS = 50
 ROOM_IDLE_TTL_SEC = 3600
-BLUNDER_THRESHOLD_CP = 300
+BLUNDER_STEPS_CP = [300, 200, 100, 50]  # 3.0 -> 2.0 -> 1.0 -> 0.5 pawns after consecutive clean turns
 SNAP_CLOCK_MS = 6000
 GHOST_RATE_STEP = 0.25  # +0.25x clock speed per ghost hovering over a seat
 SLAM_SHIELD_SEC = 3.0
@@ -112,6 +112,7 @@ class Room:
         self.last_move_squares: List[int] = []
         self.board_reset_msg: str = ""
         self.high_eval_streak: int = 0
+        self.clean_streak: int = 0
         # Shared revolver
         self.gun_chambers: List[bool] = []  # True = live bullet
         self.gun_live_total: int = 1
@@ -186,6 +187,7 @@ class Room:
             return "Need at least 2 players to start."
         self.deaths = 0
         self.turn_num = 0
+        self.clean_streak = 0
         self.last_bell_index = -1
         self.events.clear()
         self.fen_pool = MIDDLEGAME_FENS[:]
@@ -204,6 +206,7 @@ class Room:
     def return_to_lobby(self) -> None:
         self.phase = "lobby"
         self.turn_num += 1  # invalidates any in-flight engine worker
+        self.clean_streak = 0
         self.pull_queue.clear()
         self.last_shot = None
         self.verdict_text = ""
@@ -255,6 +258,9 @@ class Room:
                 p.haunt_target = None
         if self.turn_num > 1:
             self._emit("turn", f"Turn {self.turn_num}")
+
+    def current_blunder_cp(self) -> int:
+        return BLUNDER_STEPS_CP[min(self.clean_streak, len(BLUNDER_STEPS_CP) - 1)]
 
     def _ghosts_on(self, target_pid: str) -> List[Player]:
         return [p for p in self.players if (not p.alive) and p.haunt_target == target_pid]
@@ -315,6 +321,7 @@ class Room:
             bm = Move.from_uci(best_uci) if best_uci else None
             self.best_move_san = board.san(bm) if bm else None
 
+            threshold_cp = self.current_blunder_cp()
             self.timed_out_pids = []
             self.secret_blunder_pids = []
             for p in self.alive_players():
@@ -331,7 +338,7 @@ class Room:
                     p.move_san = board.san(m)
                     p.piece_type = board.piece_type_name(m)
                     sc = eval_cache.get(p.move_uci, best_score)
-                    bl, reason = is_blunder(best_score, sc, BLUNDER_THRESHOLD_CP)
+                    bl, reason = is_blunder(best_score, sc, threshold_cp)
                     p.is_blunder = bl
                     p.blunder_reason = reason
                     p.eval_display = sc.display()
@@ -341,12 +348,25 @@ class Room:
             alive_count = len(self.alive_players())
             self.effective_mode = "shootout" if (self.mode == "shootout" or alive_count < 3) else "liars"
 
+            had_any_blunder = bool(self.secret_blunder_pids or self.timed_out_pids)
+            if not had_any_blunder:
+                prev_cp = self.current_blunder_cp()
+                self.clean_streak += 1
+                next_cp = self.current_blunder_cp()
+                next_txt = f"{next_cp / 100.0:.1f}"
+                if next_cp < prev_cp:
+                    msg = f"Clean turn — blunder line tightens to {next_txt} pawns!"
+                    self._emit("tighten", msg)
+                else:
+                    msg = f"Clean turn — blunder line stays at {next_txt} pawns!"
+                self._enter_resolve(now, msg)
+                return
+
+            self.clean_streak = 0
+
             if self.effective_mode == "shootout":
                 self.reveal_moves = True
                 offenders = self.timed_out_pids + self.secret_blunder_pids
-                if not offenders:
-                    self._enter_resolve(now, "Clean turn — nobody blundered.")
-                    return
                 self.pull_queue = [
                     {
                         "pid": pid,
@@ -361,9 +381,6 @@ class Room:
                 self._enter_pull(now)
             else:
                 # Liar's Table (3+ alive)
-                if not self.secret_blunder_pids and not self.timed_out_pids:
-                    self._enter_resolve(now, "Clean turn — zero blunders.")
-                    return
                 if not self.secret_blunder_pids:
                     # Only visible timeouts — nothing secret to lie about
                     self.pull_queue = [
@@ -759,6 +776,8 @@ class Room:
                 "in_check_sq": self.board.kings[self.board.turn] if self.board.in_check() else -1,
                 "last_move": self.last_move_squares,
                 "board_reset_msg": self.board_reset_msg,
+                "blunder_cp": self.current_blunder_cp(),
+                "clean_streak": self.clean_streak,
                 "snap_triggered": self.snap_triggered,
                 "phase_left_ms": max(0, int(round((self.phase_deadline - now) * 1000))) if self.phase_deadline > 0 else 0,
                 "pull_paused": self.phase == "pull" and self.pull_pause_until > now,
