@@ -1,8 +1,11 @@
-"""Blunder Roulette — bare-bones online 2D playtest server.
+"""Blunder Roulette — online 2D playtest server (4 playable modes).
 
 Zero external Python packages required (stdlib ThreadingHTTPServer + chess_engine).
-Uses real Stockfish when available (automatic in the Render Dockerfile), and falls
-back to a lightweight pure-Python evaluator when run locally without Stockfish.
+Modes selectable in the lobby:
+  - path_a   : Group Vote Bluff (no Confess, simultaneous vote, weakest move = liar on quiet turns, Bait Token)
+  - liars    : Classic Liar's Table (original Confess + rotating Bell, with bug fixes)
+  - cards    : Move-Card Bluff (deal 4 unlabeled real chess moves from 8 safe / 12 blunders, drop 1-3, call LIAR!, Bait Token)
+  - shootout : Instant Shootout (no lying, pure speed chess + revolver)
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import random
 import string
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +33,7 @@ from chess_engine import (
     EvalScore,
     Move,
     create_engine,
+    eval_drop_cp,
     is_blunder,
 )
 
@@ -39,22 +44,30 @@ ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 MAX_PLAYERS = 8
 MAX_ROOMS = 50
 ROOM_IDLE_TTL_SEC = 3600
-BLUNDER_STEPS_CP = [300, 200, 100, 50]  # 3.0 -> 2.0 -> 1.0 -> 0.5 pawns after consecutive clean turns
+BLUNDER_STEPS_CP = [300, 200, 100, 50]
 SNAP_CLOCK_MS = 6000
-GHOST_RATE_STEP = 0.25  # +0.25x clock speed per ghost hovering over a seat
+GHOST_RATE_STEP = 0.25
+GHOST_RATE_CAP_CARDS = 1.5
 SLAM_SHIELD_SEC = 3.0
 CONFESS_SEC = 9.0
 ACCUSE_SEC = 45.0
+VOTE_SEC = 15.0
+CARDS_PEEK_SEC = 5.0
+CARDS_TURN_MS = 10000.0
+CARDS_SAFE_MAX_CP = 80
+CARDS_BLUNDER_MIN_CP = 200
+CARDS_DECK_SAFE = 8
+CARDS_DECK_BLUNDER = 12
 PULL_TIMEOUT_SEC = 7.0
 PULL_PAUSE_SEC = 1.9
-RESOLVE_SEC = 5.5
+RESOLVE_SEC = 5.0
 RESET_EVAL_CP = 800
 RESET_STREAK_TURNS = 2
 
 ENGINE = create_engine()
 
 
-def _rand_id(length: int = 12) -> str:
+def _rand_id(length: int = 10) -> str:
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=length))
 
 
@@ -66,13 +79,27 @@ def _rand_room_code(existing: set[str]) -> str:
     return "".join(random.choices(ROOM_CHARS, k=6))
 
 
+def _drop_label(drop_cp: int, after: EvalScore, best: EvalScore) -> str:
+    if after.mate is not None and after.mate < 0 and not (best.mate is not None and best.mate < 0):
+        return f"mate in {abs(after.mate)}"
+    if best.mate is not None and best.mate > 0 and not (after.mate is not None and after.mate > 0):
+        return "missed mate"
+    return f"-{max(0, drop_cp) / 100.0:.1f}p"
+
+
 @dataclass
 class Player:
     pid: str
     name: str
     alive: bool = True
-    # Turn state
-    clock_ms: float = 20000.0
+    # Match-level
+    bait_left: int = 1
+    personal_chambers: List[bool] = field(default_factory=list)
+    haunt_target: Optional[str] = None
+    haunt_kills: int = 0
+    killed_by_ghosts: List[str] = field(default_factory=list)
+    # Simultaneous turn state
+    clock_ms: float = 10000.0
     locked: bool = False
     timed_out: bool = False
     locked_clock_ms: float = 0.0
@@ -82,14 +109,16 @@ class Player:
     is_blunder: bool = False
     blunder_reason: str = ""
     eval_display: str = ""
-    haunted_at_lock: List[str] = field(default_factory=list)  # ghost pids at lock
+    move_sort_key: int = 0
+    haunted_at_lock: List[str] = field(default_factory=list)
     slam_used: bool = False
     slam_shield_until: float = 0.0
-    confess_choice: Optional[str] = None  # "confess" | "lie" | "decoy"
-    # Ghost & match state
-    haunt_target: Optional[str] = None
-    haunt_kills: int = 0
-    killed_by_ghosts: List[str] = field(default_factory=list)
+    confess_choice: Optional[str] = None
+    vote_target: Optional[str] = None
+    bait_armed: bool = False
+    # Path C (Move-Card Bluff) hand state
+    hand: List[Dict[str, Any]] = field(default_factory=list)
+    hand_safe: bool = False
     last_seen: float = field(default_factory=time.monotonic)
 
 
@@ -100,12 +129,12 @@ class Room:
         self.players: List[Player] = [host]
         self.host_pid: str = host.pid
         # Settings
-        self.mode: str = "liars"  # "liars" | "shootout"
-        self.turn_seconds: int = 20
-        self.start_type: str = "middlegame"  # "middlegame" | "opening"
+        self.mode: str = "path_a"  # "path_a" | "liars" | "cards" | "shootout"
+        self.turn_seconds: int = 10
+        self.start_type: str = "middlegame"
         # Match state
         self.phase: str = "lobby"
-        self.effective_mode: str = "liars"
+        self.effective_mode: str = "path_a"
         self.turn_num: int = 0
         self.board: Board = Board(START_FEN)
         self.fen_pool: List[str] = []
@@ -113,35 +142,49 @@ class Room:
         self.board_reset_msg: str = ""
         self.high_eval_streak: int = 0
         self.clean_streak: int = 0
-        # Shared revolver
-        self.gun_chambers: List[bool] = []  # True = live bullet
+        # Shared revolver (Path A / Classic / Shootout)
+        self.gun_chambers: List[bool] = []
         self.gun_live_total: int = 1
         self.deaths: int = 0
-        # Turn tracking
+        # Simultaneous turn tracking
         self.last_tick: float = time.monotonic()
         self.phase_deadline: float = 0.0
         self.snap_triggered: bool = False
         self.best_move_uci: Optional[str] = None
         self.best_move_san: Optional[str] = None
-        self.best_eval: EvalScore = EvalScore(cp=0)
         self.timed_out_pids: List[str] = []
         self.secret_blunder_pids: List[str] = []
         self.confessed_pids: List[str] = []
         self.hidden_blunder_pids: List[str] = []
         self.last_bell_index: int = -1
         self.bell_pid: Optional[str] = None
+        self.vote_tally: Dict[str, List[str]] = {}
         self.verdict_text: str = ""
         self.headline: str = ""
         self.played_white_san: Optional[str] = None
         self.played_black_san: Optional[str] = None
         self.reveal_moves: bool = False
         self.resolve_ready: bool = False
+        # Path C (Move-Card Bluff) hand tracking
+        self.cards_dir: int = 1
+        self.cards_start_idx: int = -1
+        self.cards_active_pid: Optional[str] = None
+        self.cards_must_call: bool = False
+        self.cards_last_drop: Optional[Dict[str, Any]] = None
+        self.cards_pile: List[Dict[str, Any]] = []
+        self.cards_safe_pool: List[str] = []
+        self.cards_deck_safe_n: int = CARDS_DECK_SAFE
+        self.cards_deck_blunder_n: int = CARDS_DECK_BLUNDER
+        self.cards_max_drop: int = 3
+        self.cards_flip_result: Optional[Dict[str, Any]] = None
+        self.cards_pending_pull: List[Dict[str, Any]] = []
+        self.cards_sneaked: List[str] = []
         # Pull queue
         self.pull_queue: List[Dict[str, Any]] = []
         self.after_pulls: str = "resolve"
         self.pull_pause_until: float = 0.0
         self.last_shot: Optional[Dict[str, Any]] = None
-        # Event log (for SFX + short banners)
+        # Events
         self.event_seq: int = 0
         self.events: List[Dict[str, Any]] = []
         self.last_activity: float = time.monotonic()
@@ -152,8 +195,8 @@ class Room:
         if extra:
             ev.update(extra)
         self.events.append(ev)
-        if len(self.events) > 25:
-            self.events = self.events[-25:]
+        if len(self.events) > 30:
+            self.events = self.events[-30:]
 
     def get_player(self, pid: str) -> Optional[Player]:
         for p in self.players:
@@ -164,60 +207,94 @@ class Room:
     def alive_players(self) -> List[Player]:
         return [p for p in self.players if p.alive]
 
+    def current_blunder_cp(self) -> int:
+        return BLUNDER_STEPS_CP[min(self.clean_streak, len(BLUNDER_STEPS_CP) - 1)]
+
     def _reload_shared_gun(self) -> None:
         self.gun_live_total = min(3, 1 + self.deaths)
         self.gun_chambers = [True] * self.gun_live_total + [False] * (6 - self.gun_live_total)
         random.shuffle(self.gun_chambers)
 
+    def _init_personal_gun(self, size: int) -> List[bool]:
+        ch = [True] + [False] * (size - 1)
+        random.shuffle(ch)
+        return ch
+
+    def _next_fen(self, is_reset: bool = False) -> str:
+        if self.start_type == "opening" and not is_reset and self.mode != "cards":
+            return START_FEN
+        if not self.fen_pool:
+            self.fen_pool = MIDDLEGAME_FENS[:]
+            random.shuffle(self.fen_pool)
+        return self.fen_pool.pop()
+
     def _load_fresh_board(self, is_reset: bool = False) -> None:
-        if self.start_type == "opening" and not is_reset:
-            fen = START_FEN
-        else:
-            if not self.fen_pool:
-                self.fen_pool = MIDDLEGAME_FENS[:]
-                random.shuffle(self.fen_pool)
-            fen = self.fen_pool.pop()
-        self.board = Board(fen)
+        self.board = Board(self._next_fen(is_reset=is_reset))
         self.last_move_squares = []
         self.high_eval_streak = 0
-        self.board_reset_msg = "Board was decided — loaded a fresh position." if is_reset else ""
+        self.board_reset_msg = "Loaded a fresh board position." if is_reset else ""
 
     def start_match(self) -> Optional[str]:
         if len(self.players) < 2:
             return "Need at least 2 players to start."
+        # Shuffle seat order so the host doesn't unfairly pull first or always hold Bell #1
+        random.shuffle(self.players)
         self.deaths = 0
         self.turn_num = 0
         self.clean_streak = 0
         self.last_bell_index = -1
+        self.cards_start_idx = -1
+        self.cards_dir = -1  # flipped to +1 on hand 1
         self.events.clear()
         self.fen_pool = MIDDLEGAME_FENS[:]
         random.shuffle(self.fen_pool)
         self._reload_shared_gun()
+        personal_size = 5 if len(self.players) >= 5 else 6
         for p in self.players:
             p.alive = True
+            p.bait_left = 1 if self.mode in ("path_a", "cards") else 0
+            p.personal_chambers = self._init_personal_gun(personal_size)
             p.haunt_target = None
             p.haunt_kills = 0
             p.killed_by_ghosts = []
+            p.hand = []
+            p.hand_safe = False
         self._load_fresh_board(is_reset=False)
-        self._start_turn(time.monotonic())
-        self._emit("start", "Match started. Pick your move as White.")
+        now = time.monotonic()
+        if self.mode == "cards":
+            self._start_cards_hand(now)
+            self._emit("start", "Move-Card Bluff started. Judge your 4 arrows.")
+        else:
+            self._start_turn(now)
+            self._emit("start", "Match started. Pick your move as White.")
         return None
 
     def return_to_lobby(self) -> None:
         self.phase = "lobby"
-        self.turn_num += 1  # invalidates any in-flight engine worker
+        self.turn_num += 1
         self.clean_streak = 0
         self.pull_queue.clear()
         self.last_shot = None
         self.verdict_text = ""
         self.headline = ""
         self.board_reset_msg = ""
+        self.cards_last_drop = None
+        self.cards_flip_result = None
+        self.cards_pile = []
+        self.vote_tally = {}
         for p in self.players:
             p.alive = True
             p.haunt_target = None
             p.haunt_kills = 0
             p.killed_by_ghosts = []
+            p.hand = []
+            p.bait_armed = False
         self._emit("lobby", "Back in the lobby.")
+
+    def _ghosts_on(self, target_pid: str) -> List[Player]:
+        return [p for p in self.players if (not p.alive) and p.haunt_target == target_pid]
+
+    # ---------------- Simultaneous Modes (Path A, Classic Liar's, Shootout) ----------------
 
     def _start_turn(self, now: float) -> None:
         self.turn_num += 1
@@ -229,6 +306,7 @@ class Room:
         self.confessed_pids = []
         self.hidden_blunder_pids = []
         self.bell_pid = None
+        self.vote_tally = {}
         self.verdict_text = ""
         self.headline = ""
         self.played_white_san = None
@@ -250,20 +328,17 @@ class Room:
             p.is_blunder = False
             p.blunder_reason = ""
             p.eval_display = ""
+            p.move_sort_key = 0
             p.haunted_at_lock = []
             p.slam_used = False
             p.slam_shield_until = 0.0
             p.confess_choice = None
+            p.vote_target = None
+            p.bait_armed = False
             if p.alive or p.haunt_target not in alive_pids:
                 p.haunt_target = None
         if self.turn_num > 1:
             self._emit("turn", f"Turn {self.turn_num}")
-
-    def current_blunder_cp(self) -> int:
-        return BLUNDER_STEPS_CP[min(self.clean_streak, len(BLUNDER_STEPS_CP) - 1)]
-
-    def _ghosts_on(self, target_pid: str) -> List[Player]:
-        return [p for p in self.players if (not p.alive) and p.haunt_target == target_pid]
 
     def _check_snap(self) -> None:
         alive = self.alive_players()
@@ -285,45 +360,47 @@ class Room:
             fen_snap = self.board.fen()
             turn_snap = self.turn_num
             moves_snap = {p.pid: p.move_uci for p in alive if p.move_uci and not p.timed_out}
-            t = threading.Thread(
+            threading.Thread(
                 target=self._run_eval_worker,
                 args=(turn_snap, fen_snap, moves_snap),
                 daemon=True,
-            )
-            t.start()
+            ).start()
 
     def _run_eval_worker(self, turn_snap: int, fen_snap: str, moves_snap: Dict[str, str]) -> None:
         board = Board(fen_snap)
-        best_uci, best_score = ENGINE.evaluate(fen_snap, movetime_ms=280, depth=12)
-        distinct = set(moves_snap.values())
-        eval_cache: Dict[str, EvalScore] = {}
-        for uci in distinct:
-            m = Move.from_uci(uci)
-            if not m:
-                continue
-            b2 = board.copy()
-            b2.push(m)
-            if b2.is_game_over():
-                if b2.in_check():
-                    eval_cache[uci] = EvalScore(mate=1)
+        all_scores = ENGINE.evaluate_all(fen_snap, movetime_ms=550, depth=10)
+        # Ensure every submitted move is scored at the same consistent depth
+        for uci in set(moves_snap.values()):
+            if uci not in all_scores:
+                m = Move.from_uci(uci)
+                if not m:
+                    continue
+                b2 = board.copy()
+                b2.push(m)
+                if b2.is_game_over():
+                    all_scores[uci] = EvalScore(mate=1) if b2.in_check() else EvalScore(cp=0)
                 else:
-                    eval_cache[uci] = EvalScore(cp=0)
-            else:
-                _, opp_score = ENGINE.evaluate(b2.fen(), movetime_ms=220, depth=10)
-                eval_cache[uci] = opp_score.negated()
+                    _, opp = ENGINE.evaluate(b2.fen(), movetime_ms=180, depth=9)
+                    all_scores[uci] = opp.negated()
+
+        if all_scores:
+            best_uci = max(all_scores, key=lambda u: all_scores[u].sort_key())
+            best_score = all_scores[best_uci]
+        else:
+            best_uci, best_score = ENGINE.evaluate(fen_snap, movetime_ms=250, depth=10)
 
         with self.lock:
             if self.turn_num != turn_snap or self.phase != "evaluating":
                 return
             now = time.monotonic()
             self.best_move_uci = best_uci
-            self.best_eval = best_score
             bm = Move.from_uci(best_uci) if best_uci else None
             self.best_move_san = board.san(bm) if bm else None
 
             threshold_cp = self.current_blunder_cp()
             self.timed_out_pids = []
             self.secret_blunder_pids = []
+            submitted: List[Player] = []
             for p in self.alive_players():
                 if p.timed_out or not p.move_uci:
                     p.is_blunder = True
@@ -337,16 +414,30 @@ class Room:
                     assert m is not None
                     p.move_san = board.san(m)
                     p.piece_type = board.piece_type_name(m)
-                    sc = eval_cache.get(p.move_uci, best_score)
+                    sc = all_scores.get(p.move_uci, best_score)
+                    p.move_sort_key = sc.sort_key()
                     bl, reason = is_blunder(best_score, sc, threshold_cp)
                     p.is_blunder = bl
                     p.blunder_reason = reason
                     p.eval_display = sc.display()
+                    submitted.append(p)
                     if bl:
                         self.secret_blunder_pids.append(p.pid)
 
             alive_count = len(self.alive_players())
-            self.effective_mode = "shootout" if (self.mode == "shootout" or alive_count < 3) else "liars"
+            if self.mode == "shootout" or alive_count < 3:
+                self.effective_mode = "shootout"
+            else:
+                self.effective_mode = self.mode  # "path_a" or "liars"
+
+            # Path A: on a quiet turn (no blunders, no timeouts), weakest move becomes the secret liar
+            if self.effective_mode == "path_a" and not self.secret_blunder_pids and not self.timed_out_pids and submitted:
+                worst_key = min(p.move_sort_key for p in submitted)
+                worst_cands = [p for p in submitted if p.move_sort_key == worst_key]
+                chosen = random.choice(worst_cands)
+                chosen.is_blunder = True
+                chosen.blunder_reason = f"weakest move ({chosen.blunder_reason})"
+                self.secret_blunder_pids.append(chosen.pid)
 
             had_any_blunder = bool(self.secret_blunder_pids or self.timed_out_pids)
             if not had_any_blunder:
@@ -367,6 +458,7 @@ class Room:
             if self.effective_mode == "shootout":
                 self.reveal_moves = True
                 offenders = self.timed_out_pids + self.secret_blunder_pids
+                random.shuffle(offenders)  # Fair tie order
                 self.pull_queue = [
                     {
                         "pid": pid,
@@ -379,10 +471,11 @@ class Room:
                 self.after_pulls = "resolve"
                 self.headline = f"{len(offenders)} {'blunder' if len(offenders) == 1 else 'blunders'} — pull the trigger."
                 self._enter_pull(now)
+            elif self.effective_mode == "path_a":
+                self._enter_path_a_after_eval(now)
             else:
-                # Liar's Table (3+ alive)
+                # Classic Liar's Table (Path B)
                 if not self.secret_blunder_pids:
-                    # Only visible timeouts — nothing secret to lie about
                     self.pull_queue = [
                         {"pid": pid, "pulls": 1, "gun": "shared", "reason": "Timed out"}
                         for pid in self.timed_out_pids
@@ -396,6 +489,105 @@ class Room:
                 n = len(self.secret_blunder_pids)
                 self.headline = f"{n} hidden {'blunder' if n == 1 else 'blunders'} — confess or lie."
                 self._emit("bell", self.headline)
+
+    def _enter_path_a_after_eval(self, now: float) -> None:
+        self.hidden_blunder_pids = list(self.secret_blunder_pids)
+        clean_alive = [p for p in self.alive_players() if p.pid not in self.hidden_blunder_pids and p.pid not in self.timed_out_pids]
+        # If no hidden blunder or nobody left clean -> skip vote, offenders pull 1 shared
+        if not self.hidden_blunder_pids or not clean_alive:
+            offenders = self.timed_out_pids + self.hidden_blunder_pids
+            random.shuffle(offenders)
+            self.reveal_moves = True
+            self.pull_queue = [
+                {"pid": pid, "pulls": 1, "gun": "shared", "reason": "Timed out" if pid in self.timed_out_pids else "Blunder"}
+                for pid in offenders
+            ]
+            self.after_pulls = "resolve"
+            self.headline = "Everyone slipped — pull the trigger." if self.hidden_blunder_pids else "Timed-out players pull."
+            self._enter_pull(now)
+            return
+
+        if self.timed_out_pids:
+            to_list = list(self.timed_out_pids)
+            random.shuffle(to_list)
+            self.pull_queue = [{"pid": pid, "pulls": 1, "gun": "shared", "reason": "Timed out"} for pid in to_list]
+            self.after_pulls = "vote"
+            self.headline = "Timed-out players pull first — then everyone votes."
+            self._enter_pull(now)
+        else:
+            self._enter_vote(now)
+
+    def _enter_vote(self, now: float) -> None:
+        self.hidden_blunder_pids = [pid for pid in self.hidden_blunder_pids if (p := self.get_player(pid)) and p.alive]
+        clean_alive = [p for p in self.alive_players() if p.pid not in self.hidden_blunder_pids and p.pid not in self.timed_out_pids]
+        if len(self.alive_players()) < 3 or not self.hidden_blunder_pids or not clean_alive:
+            if self.hidden_blunder_pids:
+                self.reveal_moves = True
+                self.pull_queue = [{"pid": pid, "pulls": 1, "gun": "shared", "reason": "Blunder"} for pid in self.hidden_blunder_pids]
+                self.after_pulls = "resolve"
+                self._enter_pull(now)
+            else:
+                self._enter_resolve(now, "No hidden blunder left.")
+            return
+        self.phase = "vote"
+        self.phase_deadline = now + VOTE_SEC
+        self.vote_tally = {}
+        for p in self.players:
+            p.vote_target = None
+            p.bait_armed = False
+        cnt = len(self.hidden_blunder_pids)
+        self.headline = f"{cnt} {'liar' if cnt == 1 else 'liars'} — argue and point!"
+        self._emit("bell", self.headline)
+
+    def _resolve_vote(self, now: float) -> None:
+        voters = [p for p in self.alive_players() if p.pid not in self.timed_out_pids]
+        tally: Dict[str, List[str]] = {}
+        counts: Counter[str] = Counter()
+        valid_ids = {p.pid for p in voters}
+        for v in voters:
+            if v.vote_target and v.vote_target in valid_ids and v.vote_target != v.pid:
+                counts[v.vote_target] += 1
+                tally.setdefault(v.vote_target, []).append(v.name)
+        self.vote_tally = tally
+        self.reveal_moves = True
+
+        if not counts:
+            self.verdict_text = "Nobody voted — random player pulls once."
+            pick = random.choice(voters) if voters else random.choice(self.alive_players())
+            self.pull_queue = [{"pid": pick.pid, "pulls": 1, "gun": "shared", "reason": "No vote"}]
+        else:
+            top_n = max(counts.values())
+            top_pids = [pid for pid, c in counts.items() if c == top_n]
+            accused_pid = random.choice(top_pids)
+            accused = self.get_player(accused_pid)
+            assert accused is not None
+            tie_note = " (tie-break)" if len(top_pids) > 1 else ""
+            if accused_pid in self.hidden_blunder_pids:
+                self.verdict_text = f"CAUGHT{tie_note}! {accused.name} lied — pulls twice."
+                self.pull_queue = [{"pid": accused_pid, "pulls": 2, "gun": "shared", "reason": "Caught lying"}]
+            elif accused.bait_armed:
+                self.verdict_text = f"BAIT TRAP{tie_note}! {accused.name} was clean — everyone else pulls once!"
+                others = [p.pid for p in self.alive_players() if p.pid != accused_pid]
+                random.shuffle(others)
+                self.pull_queue = [{"pid": pid, "pulls": 1, "gun": "shared", "reason": f"Baited by {accused.name}" } for pid in others]
+            else:
+                wrong_clean = [
+                    v.pid for v in voters
+                    if v.vote_target == accused_pid and v.pid not in self.hidden_blunder_pids
+                ]
+                random.shuffle(wrong_clean)
+                if not wrong_clean:
+                    others = [p.pid for p in self.alive_players() if p.pid != accused_pid]
+                    wrong_clean = [random.choice(others)] if others else []
+                self.verdict_text = f"WRONG{tie_note}! {accused.name} was clean — wrong voters pull once."
+                self.pull_queue = [{"pid": pid, "pulls": 1, "gun": "shared", "reason": "Wrong vote"} for pid in wrong_clean]
+
+        self.headline = self.verdict_text
+        self.after_pulls = "resolve"
+        self._emit("verdict", self.verdict_text)
+        self._enter_pull(now)
+
+    # --- Classic Liar's Table (Path B) helpers ---
 
     def _finish_confess(self, now: float) -> None:
         self.confessed_pids = []
@@ -412,6 +604,7 @@ class Room:
             p = self.get_player(pid)
             if p and p.alive:
                 queue.append({"pid": pid, "pulls": 1, "gun": "shared", "reason": "Timed out"})
+        random.shuffle(queue)
 
         if self.confessed_pids:
             names = ", ".join(self.get_player(pid).name for pid in self.confessed_pids if self.get_player(pid))
@@ -435,13 +628,11 @@ class Room:
         return [p for p in self.alive_players() if p.pid not in excluded]
 
     def _enter_accuse(self, now: float) -> None:
-        # Prune any hidden blunderer who somehow died
         self.hidden_blunder_pids = [pid for pid in self.hidden_blunder_pids if (p := self.get_player(pid)) and p.alive]
         alive = self.alive_players()
         if len(alive) < 2 or not self.hidden_blunder_pids:
             self._enter_resolve(now, "No hidden blunders left.")
             return
-        # Rotate bell clockwise over self.players
         n = len(self.players)
         chosen: Optional[Player] = None
         for step in range(1, n + 1):
@@ -455,7 +646,16 @@ class Room:
             return
         self.bell_pid = chosen.pid
         if not self._valid_accuse_targets():
-            self._enter_resolve(now, "No eligible suspect left.")
+            # Fix 0-pull escape bug: if Bell-holder is the remaining liar, they pull once
+            if chosen.pid in self.hidden_blunder_pids:
+                self.reveal_moves = True
+                self.verdict_text = f"No other suspect — {chosen.name} is exposed and pulls once."
+                self.headline = self.verdict_text
+                self.pull_queue = [{"pid": chosen.pid, "pulls": 1, "gun": "shared", "reason": "Exposed liar"}]
+                self.after_pulls = "resolve"
+                self._enter_pull(now)
+            else:
+                self._enter_resolve(now, "No eligible suspect left.")
             return
         self.phase = "accuse"
         self.phase_deadline = now + ACCUSE_SEC
@@ -488,11 +688,318 @@ class Room:
         self._emit("verdict", self.verdict_text)
         self._enter_pull(now)
 
+    # ---------------- Path C: Move-Card Bluff ----------------
+
+    def _start_cards_hand(self, now: float) -> None:
+        self.turn_num += 1
+        self.cards_dir = -self.cards_dir
+        self.phase = "evaluating"
+        self.effective_mode = "cards"
+        self.headline = "Dealing move cards..."
+        self.verdict_text = ""
+        self.cards_last_drop = None
+        self.cards_pile = []
+        self.cards_flip_result = None
+        self.cards_pending_pull = []
+        self.cards_must_call = False
+        self.cards_active_pid = None
+        self.cards_sneaked = []
+        self.played_white_san = None
+        self.played_black_san = None
+        self.last_shot = None
+        self.pull_queue = []
+        self.pull_pause_until = 0.0
+        self.resolve_ready = False
+        alive_pids = {p.pid for p in self.alive_players()}
+        for p in self.players:
+            p.hand = []
+            p.hand_safe = not p.alive
+            p.clock_ms = CARDS_TURN_MS
+            p.slam_used = False
+            p.slam_shield_until = 0.0
+            p.timed_out = False
+            p.is_blunder = False
+            p.haunted_at_lock = []
+            p.bait_armed = False
+            if p.alive or p.haunt_target not in alive_pids:
+                p.haunt_target = None
+
+        fen_snap = self.board.fen()
+        turn_snap = self.turn_num
+        fallback_fens = MIDDLEGAME_FENS[:]
+        random.shuffle(fallback_fens)
+        threading.Thread(
+            target=self._run_deal_cards_worker,
+            args=(turn_snap, fen_snap, fallback_fens[:3]),
+            daemon=True,
+        ).start()
+
+    def _build_cards_deck(self, fen: str):
+        b = Board(fen)
+        if b.turn != 1 or b.is_game_over():
+            return None
+        scores = ENGINE.evaluate_all(fen, movetime_ms=650, depth=10)
+        if len(scores) < 20:
+            # Fill any missing legal moves with fallback scores if Stockfish was slow on 0.1 CPU
+            fb = b.legal_moves()
+            if len(fb) < 20:
+                return None
+            for m in fb:
+                u = m.to_uci()
+                if u not in scores:
+                    b2 = b.copy()
+                    b2.push(m)
+                    scores[u] = EvalScore(cp=0) if b2.is_game_over() else EvalScore(cp=-300)
+        best_uci = max(scores, key=lambda u: scores[u].sort_key())
+        best_sc = scores[best_uci]
+        ranked = sorted(scores.items(), key=lambda kv: eval_drop_cp(best_sc, kv[1]))
+        strict_safe = [(u, s) for u, s in ranked if eval_drop_cp(best_sc, s) <= CARDS_SAFE_MAX_CP]
+        strict_bl = [(u, s) for u, s in ranked if eval_drop_cp(best_sc, s) >= CARDS_BLUNDER_MIN_CP]
+
+        is_strict = len(strict_safe) >= CARDS_DECK_SAFE and len(strict_bl) >= CARDS_DECK_BLUNDER
+        chosen_safe = random.sample(strict_safe, CARDS_DECK_SAFE) if len(strict_safe) >= CARDS_DECK_SAFE else list(strict_safe)
+        chosen_safe_set = {u for u, _ in chosen_safe}
+        if len(chosen_safe) < CARDS_DECK_SAFE:
+            for u, s in ranked:
+                if u not in chosen_safe_set:
+                    chosen_safe.append((u, s))
+                    chosen_safe_set.add(u)
+                    if len(chosen_safe) == CARDS_DECK_SAFE:
+                        break
+
+        bl_pool = [(u, s) for u, s in strict_bl if u not in chosen_safe_set]
+        chosen_bl = random.sample(bl_pool, CARDS_DECK_BLUNDER) if len(bl_pool) >= CARDS_DECK_BLUNDER else list(bl_pool)
+        chosen_bl_set = {u for u, _ in chosen_bl}
+        if len(chosen_bl) < CARDS_DECK_BLUNDER:
+            for u, s in reversed(ranked):
+                if u not in chosen_safe_set and u not in chosen_bl_set:
+                    chosen_bl.append((u, s))
+                    chosen_bl_set.add(u)
+                    if len(chosen_bl) == CARDS_DECK_BLUNDER:
+                        break
+
+        deck: List[Dict[str, Any]] = []
+        for u, s in chosen_safe:
+            m = Move.from_uci(u)
+            assert m is not None
+            deck.append({
+                "id": _rand_id(8),
+                "uci": u,
+                "san": b.san(m),
+                "src": m.src,
+                "dst": m.dst,
+                "is_blunder": False,
+                "drop_label": _drop_label(eval_drop_cp(best_sc, s), s, best_sc),
+            })
+        for u, s in chosen_bl:
+            m = Move.from_uci(u)
+            assert m is not None
+            deck.append({
+                "id": _rand_id(8),
+                "uci": u,
+                "san": b.san(m),
+                "src": m.src,
+                "dst": m.dst,
+                "is_blunder": True,
+                "drop_label": _drop_label(eval_drop_cp(best_sc, s), s, best_sc),
+            })
+        random.shuffle(deck)
+        safe_pool = [u for u, _ in chosen_safe]
+        return fen, deck, safe_pool, is_strict
+
+    def _run_deal_cards_worker(self, turn_snap: int, fen_snap: str, backups: List[str]) -> None:
+        result = self._build_cards_deck(fen_snap)
+        reset_board = False
+        if result is None or not result[3]:
+            for bf in backups:
+                cand = self._build_cards_deck(bf)
+                if cand is not None and (result is None or cand[3]):
+                    result = cand
+                    reset_board = True
+                    if cand[3]:
+                        break
+        if result is None:
+            result = self._build_cards_deck(MIDDLEGAME_FENS[0])
+            reset_board = True
+        assert result is not None
+        used_fen, deck, safe_pool, _ = result
+
+        with self.lock:
+            if self.turn_num != turn_snap or self.phase != "evaluating" or self.mode != "cards":
+                return
+            now = time.monotonic()
+            if reset_board:
+                self.board = Board(used_fen)
+                self.last_move_squares = []
+                self.high_eval_streak = 0
+                self.board_reset_msg = "Loaded a sharper board for the new hand."
+            alive = self.alive_players()
+            if len(alive) < 2:
+                self._enter_gameover()
+                return
+            hand_size = 4 if len(alive) <= 4 else (3 if len(alive) <= 6 else 2)
+            self.cards_max_drop = 3 if len(alive) <= 4 else 2
+            self.cards_safe_pool = safe_pool
+            self.cards_deck_safe_n = CARDS_DECK_SAFE
+            self.cards_deck_blunder_n = CARDS_DECK_BLUNDER
+
+            cursor = 0
+            for p in alive:
+                p.hand = deck[cursor:cursor + hand_size]
+                p.hand_safe = False
+                cursor += hand_size
+
+            # Rotate starter each hand
+            n = len(self.players)
+            starter = alive[0]
+            for step in range(1, n + 1):
+                idx = (self.cards_start_idx + step) % n
+                if self.players[idx].alive:
+                    self.cards_start_idx = idx
+                    starter = self.players[idx]
+                    break
+            self.cards_active_pid = starter.pid
+            self.cards_must_call = False
+            self.phase = "cards_peek"
+            self.last_tick = now
+            self.phase_deadline = now + CARDS_PEEK_SEC
+            self.headline = f"Hand {self.turn_num} — inspect your {hand_size} moves."
+            if self.turn_num > 1:
+                self._emit("turn", self.headline)
+
+    def _next_cards_holder(self, from_pid: str) -> Optional[Player]:
+        n = len(self.players)
+        start = next((i for i, p in enumerate(self.players) if p.pid == from_pid), 0)
+        for step in range(1, n + 1):
+            idx = (start + step * self.cards_dir) % n
+            cand = self.players[idx]
+            if cand.alive and len(cand.hand) > 0:
+                return cand
+        return None
+
+    def cards_play(self, p: Player, card_ids: List[str], arm_bait: bool, now: float) -> Optional[str]:
+        if self.phase != "cards_turn" or self.cards_active_pid != p.pid:
+            return "Not your turn."
+        if self.cards_must_call:
+            return "You're the last hand — you must call LIAR!"
+        if not isinstance(card_ids, list) or not (1 <= len(card_ids) <= self.cards_max_drop):
+            return f"Pick between 1 and {self.cards_max_drop} cards."
+        if len(set(card_ids)) != len(card_ids):
+            return "Duplicate cards selected."
+        by_id = {c["id"]: c for c in p.hand}
+        if any(cid not in by_id for cid in card_ids):
+            return "Card not in your hand."
+        remaining = len(p.hand) - len(card_ids)
+        if arm_bait:
+            if p.bait_left <= 0:
+                return "No Bait Token left."
+            if remaining < 1:
+                return "Can't arm Bait on your very last card."
+            p.bait_left -= 1
+
+        dropped = [by_id[cid] for cid in card_ids]
+        drop_set = set(card_ids)
+        p.hand = [c for c in p.hand if c["id"] not in drop_set]
+        if self.cards_last_drop:
+            # Previously uncalled drop goes into the discard pile (revealed for laughs after hand)
+            self.cards_pile.extend(self.cards_last_drop["cards"])
+        self.cards_last_drop = {
+            "pid": p.pid,
+            "name": p.name,
+            "cards": dropped,
+            "baited": bool(arm_bait),
+        }
+        p.haunted_at_lock = [g.pid for g in self._ghosts_on(p.pid)]
+        if remaining == 0:
+            p.hand_safe = True
+        self._emit("drop", f"{p.name} dropped {len(dropped)} as \"ALL SAFE\".")
+
+        holders = [x for x in self.alive_players() if len(x.hand) > 0]
+        if not holders:
+            self._enter_resolve(now, "Hand emptied — dealing next hand.")
+            return None
+        if len(holders) == 1 and holders[0].pid != p.pid:
+            nxt = holders[0]
+            self.cards_active_pid = nxt.pid
+            self.cards_must_call = True
+            nxt.clock_ms = CARDS_TURN_MS
+            self.headline = f"Last hand! {nxt.name} must call LIAR! on {p.name}."
+            return None
+        nxt = self._next_cards_holder(p.pid)
+        if not nxt or nxt.pid == p.pid:
+            self._enter_resolve(now, "Hand ended.")
+            return None
+        self.cards_active_pid = nxt.pid
+        self.cards_must_call = False
+        nxt.clock_ms = CARDS_TURN_MS
+        self.headline = f"{nxt.name}'s turn — drop 1–{self.cards_max_drop} or call LIAR!"
+        return None
+
+    def cards_call(self, caller: Player, now: float) -> Optional[str]:
+        if self.phase != "cards_turn" or self.cards_active_pid != caller.pid:
+            return "Not your turn."
+        if not self.cards_last_drop or self.cards_last_drop["pid"] == caller.pid:
+            return "Nobody has dropped yet."
+        drop = self.cards_last_drop
+        dropper = self.get_player(drop["pid"])
+        dropped = drop["cards"]
+        any_blunder = any(c["is_blunder"] for c in dropped)
+        baited = bool(drop["baited"])
+
+        if any_blunder and dropper and dropper.alive:
+            victim = dropper
+            victim.is_blunder = True  # enables ghost assist credit if haunted
+            pulls = 2 if baited else 1
+            reason = "Bait backfired!" if baited else "Caught bluffing"
+            verdict = (
+                f"BAIT BACKFIRE! {dropper.name} bluffed with Bait — pulls twice!"
+                if baited else f"CAUGHT! {dropper.name} dropped a blunder — pulls once."
+            )
+        else:
+            victim = caller
+            pulls = 2 if baited else 1
+            reason = f"Baited by {drop['name']}" if baited else "Wrong LIAR! call"
+            verdict = (
+                f"BAIT TRAP! {drop['name']} was all safe — {caller.name} pulls twice!"
+                if baited else f"ALL SAFE! {caller.name} guessed wrong — pulls once."
+            )
+
+        self.cards_sneaked = [
+            f"{c['san']} ({c['drop_label']})" for c in self.cards_pile if c["is_blunder"]
+        ][:5]
+        self.cards_flip_result = {
+            "caller_name": caller.name,
+            "dropper_name": drop["name"],
+            "cards": [
+                {"san": c["san"], "src": c["src"], "dst": c["dst"], "is_blunder": c["is_blunder"], "drop_label": c["drop_label"]}
+                for c in dropped
+            ],
+            "any_blunder": any_blunder,
+            "baited": baited,
+            "victim_name": victim.name,
+            "pulls": pulls,
+            "reason": reason,
+        }
+        self.cards_pending_pull = [{"pid": victim.pid, "pulls": pulls, "gun": "personal", "reason": reason}]
+        self.verdict_text = verdict
+        self.headline = verdict
+        self.phase = "cards_flip"
+        self.phase_deadline = now + 1.8 + 0.85 * len(dropped)
+        self._emit("bell", f"{caller.name} called LIAR! on {drop['name']}!")
+        return None
+
+    # ---------------- Shared Pull / Resolve / Game Over ----------------
+
     def _enter_pull(self, now: float) -> None:
         self._drop_dead_from_queue()
+        if len(self.alive_players()) <= 1:
+            self._enter_gameover()
+            return
         if not self.pull_queue:
             if self.after_pulls == "accuse":
                 self._enter_accuse(now)
+            elif self.after_pulls == "vote":
+                self._enter_vote(now)
             else:
                 self._enter_resolve(now, self.verdict_text or self.headline or "Turn finished.")
             return
@@ -519,6 +1026,10 @@ class Room:
         gun = item["gun"]
         if gun == "fresh":
             bang = random.randint(1, 6) == 1
+        elif gun == "personal":
+            if not p.personal_chambers:
+                p.personal_chambers = self._init_personal_gun(5 if len(self.players) >= 5 else 6)
+            bang = p.personal_chambers.pop(0)
         else:
             if not self.gun_chambers:
                 self._reload_shared_gun()
@@ -538,8 +1049,10 @@ class Room:
                 if other.haunt_target == p.pid:
                     other.haunt_target = None
             p.haunt_target = None
+            p.hand = []
             self.deaths += 1
-            if gun == "shared":
+            if gun in ("shared", "fresh"):
+                # Fix: fresh-gun confession death also updates shared gun bullet tier
                 self._reload_shared_gun()
             item["pulls"] = 0
             suffix = f" (Haunted by {', '.join(haunter_names)})" if haunter_names else ""
@@ -571,19 +1084,26 @@ class Room:
         self.phase_deadline = now + RESOLVE_SEC
         self.board_reset_msg = ""
 
-        safe_moves = [
-            p.move_uci for p in self.players
-            if p.move_uci and (not p.timed_out) and (not p.is_blunder)
-        ]
-        chosen_uci = random.choice(safe_moves) if safe_moves else self.best_move_uci
+        if self.mode == "cards":
+            rev_safe = [
+                c["uci"] for c in (self.cards_last_drop["cards"] if self.cards_last_drop else [])
+                if not c["is_blunder"]
+            ]
+            chosen_uci = rev_safe[0] if rev_safe else (random.choice(self.cards_safe_pool) if self.cards_safe_pool else None)
+        else:
+            safe_moves = [
+                p.move_uci for p in self.players
+                if p.move_uci and (not p.timed_out) and (not p.is_blunder)
+            ]
+            chosen_uci = random.choice(safe_moves) if safe_moves else self.best_move_uci
+
         fen_snap = self.board.fen()
         turn_snap = self.turn_num
-        t = threading.Thread(
+        threading.Thread(
             target=self._run_advance_board,
             args=(turn_snap, fen_snap, chosen_uci),
             daemon=True,
-        )
-        t.start()
+        ).start()
 
     def _run_advance_board(self, turn_snap: int, fen_snap: str, chosen_uci: Optional[str]) -> None:
         b = Board(fen_snap)
@@ -605,7 +1125,7 @@ class Room:
 
         extreme = False
         if not b.is_game_over():
-            reply_uci, reply_score = ENGINE.evaluate(b.fen(), movetime_ms=260, depth=11)
+            reply_uci, reply_score = ENGINE.evaluate(b.fen(), movetime_ms=260, depth=10)
             if reply_score.mate is not None or abs(reply_score.cp or 0) >= RESET_EVAL_CP:
                 extreme = True
             if reply_uci:
@@ -636,10 +1156,7 @@ class Room:
         self.phase = "gameover"
         self.reveal_moves = True
         alive = self.alive_players()
-        if len(alive) == 1:
-            self.headline = f"{alive[0].name} survives the table."
-        else:
-            self.headline = "Nobody survived."
+        self.headline = f"{alive[0].name} survives the table." if len(alive) == 1 else "Nobody survived."
         self._emit("gameover", self.headline)
 
     def tick(self, now: Optional[float] = None) -> None:
@@ -667,16 +1184,53 @@ class Room:
                     self._maybe_finish_thinking()
 
             elif self.phase == "confess":
-                all_done = all(
-                    (p := self.get_player(pid)) is None or (not p.alive) or p.confess_choice in ("confess", "lie")
-                    for pid in self.secret_blunder_pids
-                )
+                # Fix timing leak: wait for ALL alive non-timed-out players to click (including decoy) or timeout
+                eligible = [p for p in self.alive_players() if p.pid not in self.timed_out_pids]
+                all_done = all(p.confess_choice in ("confess", "lie", "decoy") for p in eligible)
                 if all_done or now >= self.phase_deadline:
                     self._finish_confess(now)
 
             elif self.phase == "accuse":
                 if now >= self.phase_deadline:
                     self._resolve_accusation(now, None)
+
+            elif self.phase == "vote":
+                voters = [p for p in self.alive_players() if p.pid not in self.timed_out_pids]
+                if all(p.vote_target is not None for p in voters) or now >= self.phase_deadline:
+                    self._resolve_vote(now)
+
+            elif self.phase == "cards_peek":
+                if now >= self.phase_deadline:
+                    self.phase = "cards_turn"
+                    ap = self.get_player(self.cards_active_pid or "")
+                    if ap:
+                        ap.clock_ms = CARDS_TURN_MS
+                        self.headline = f"{ap.name}'s turn — drop 1–{self.cards_max_drop} as \"ALL SAFE\"."
+
+            elif self.phase == "cards_turn":
+                ap = self.get_player(self.cards_active_pid or "")
+                if ap and ap.alive:
+                    ghosts = self._ghosts_on(ap.pid)
+                    rate = min(GHOST_RATE_CAP_CARDS, 1.0 + GHOST_RATE_STEP * len(ghosts))
+                    ap.clock_ms = max(0.0, ap.clock_ms - dt_ms * rate)
+                    if ap.clock_ms <= 0.0:
+                        if self.cards_must_call and self.cards_last_drop:
+                            self.cards_call(ap, now)
+                        else:
+                            ap.timed_out = True
+                            ap.haunted_at_lock = [g.pid for g in ghosts]
+                            self.verdict_text = f"{ap.name} ran out of time — pulls once."
+                            self.headline = self.verdict_text
+                            self.pull_queue = [{"pid": ap.pid, "pulls": 1, "gun": "personal", "reason": "Timed out"}]
+                            self.after_pulls = "resolve"
+                            self._enter_pull(now)
+
+            elif self.phase == "cards_flip":
+                if now >= self.phase_deadline:
+                    self.pull_queue = list(self.cards_pending_pull)
+                    self.cards_pending_pull = []
+                    self.after_pulls = "resolve"
+                    self._enter_pull(now)
 
             elif self.phase == "pull":
                 if self.pull_pause_until > 0.0:
@@ -687,6 +1241,8 @@ class Room:
                         elif not self.pull_queue:
                             if self.after_pulls == "accuse":
                                 self._enter_accuse(now)
+                            elif self.after_pulls == "vote":
+                                self._enter_vote(now)
                             else:
                                 self._enter_resolve(now, self.verdict_text or "Turn finished.")
                         else:
@@ -697,7 +1253,10 @@ class Room:
 
             elif self.phase == "resolve":
                 if self.resolve_ready and now >= self.phase_deadline:
-                    self._start_turn(now)
+                    if self.mode == "cards":
+                        self._start_cards_hand(now)
+                    else:
+                        self._start_turn(now)
 
     def snapshot_for(self, pid: str, now: Optional[float] = None) -> Dict[str, Any]:
         if now is None:
@@ -710,18 +1269,29 @@ class Room:
             self.last_activity = now
 
             legal_map: Dict[str, List[Dict[str, Any]]] = {}
-            if self.phase == "thinking" and me and me.alive and not me.locked and self.board.turn == 1:
+            if self.mode != "cards" and self.phase == "thinking" and me and me.alive and not me.locked and self.board.turn == 1:
                 for m in self.board.legal_moves():
                     legal_map.setdefault(str(m.src), []).append({"dst": m.dst, "promo": m.promo, "uci": m.to_uci()})
 
             valid_targets = {p.pid for p in self._valid_accuse_targets()} if self.phase == "accuse" else set()
+            voters_ids = {p.pid for p in self.alive_players() if p.pid not in self.timed_out_pids}
             players_out = []
             for p in self.players:
                 is_self = p.pid == pid
                 ghosts = self._ghosts_on(p.pid)
-                rate = 1.0 + GHOST_RATE_STEP * len(ghosts) if (self.phase == "thinking" and p.alive and not p.locked) else 1.0
-                show_secret = self.reveal_moves or (is_self and self.phase in ("confess", "accuse", "pull"))
-                show_clue = self.phase in ("confess", "accuse", "pull", "resolve", "gameover")
+                if self.mode == "cards":
+                    active = p.pid == self.cards_active_pid and self.phase == "cards_turn"
+                    rate = min(GHOST_RATE_CAP_CARDS, 1.0 + GHOST_RATE_STEP * len(ghosts)) if active else 1.0
+                else:
+                    rate = 1.0 + GHOST_RATE_STEP * len(ghosts) if (self.phase == "thinking" and p.alive and not p.locked) else 1.0
+                show_secret = self.reveal_moves or (is_self and self.phase in ("confess", "accuse", "vote", "pull"))
+                show_clue = self.phase in ("confess", "accuse", "vote", "pull", "resolve", "gameover")
+                hide_bait_spend = (
+                    (not is_self) and (
+                        (self.phase == "vote" and p.bait_armed)
+                        or (self.phase == "cards_turn" and self.cards_last_drop is not None and self.cards_last_drop["pid"] == p.pid and self.cards_last_drop["baited"])
+                    )
+                )
                 players_out.append({
                     "pid": p.pid,
                     "name": p.name,
@@ -732,14 +1302,18 @@ class Room:
                     "clock_rate": rate,
                     "locked": p.locked,
                     "timed_out": p.timed_out,
-                    "locked_clock_ms": int(round(p.locked_clock_ms)),
-                    "piece_type": p.piece_type if show_clue else None,
-                    "move_san": p.move_san if (show_secret or (is_self and p.locked)) else None,
-                    "is_blunder": p.is_blunder if show_secret else None,
-                    "blunder_reason": p.blunder_reason if show_secret else None,
-                    "eval_display": p.eval_display if self.reveal_moves else None,
+                    "locked_clock_ms": int(round(p.locked_clock_ms)) if self.effective_mode != "path_a" else None,
+                    "piece_type": p.piece_type if (show_clue and self.mode != "cards") else None,
+                    "move_san": p.move_san if ((show_secret or (is_self and p.locked)) and self.mode != "cards") else None,
+                    "is_blunder": p.is_blunder if (show_secret and self.mode != "cards") else None,
+                    "blunder_reason": p.blunder_reason if (show_secret and self.mode != "cards") else None,
                     "confessed": p.pid in self.confessed_pids,
                     "confess_choice": p.confess_choice if is_self else None,
+                    "voted": p.vote_target is not None if self.phase == "vote" else False,
+                    "vote_target": p.vote_target if is_self else None,
+                    "votes_received": self.vote_tally.get(p.pid, []) if self.reveal_moves else [],
+                    "bait_left": p.bait_left + (1 if hide_bait_spend else 0),
+                    "bait_armed": p.bait_armed if (is_self or self.reveal_moves) else False,
                     "haunted_by": [g.name for g in ghosts],
                     "haunt_target": p.haunt_target,
                     "haunt_kills": p.haunt_kills,
@@ -747,7 +1321,14 @@ class Room:
                     "slam_shield_ms": max(0, int(round((p.slam_shield_until - now) * 1000))),
                     "has_bell": p.pid == self.bell_pid and self.phase == "accuse",
                     "can_accuse": p.pid in valid_targets and pid == self.bell_pid and self.phase == "accuse",
+                    "can_vote": self.phase == "vote" and pid in voters_ids and p.pid in voters_ids and not is_self and (me is not None and me.vote_target is None),
                     "killed_by_ghosts": p.killed_by_ghosts,
+                    # Path C public seat fields
+                    "hand_count": len(p.hand),
+                    "hand_safe": p.hand_safe,
+                    "is_cards_active": p.pid == self.cards_active_pid and self.phase in ("cards_turn", "cards_peek"),
+                    "personal_rem": len(p.personal_chambers),
+                    "personal_live": sum(1 for c in p.personal_chambers if c),
                 })
 
             active_pull = None
@@ -761,6 +1342,19 @@ class Room:
                     "gun": item["gun"],
                     "reason": item["reason"],
                     "is_mine": item["pid"] == pid,
+                }
+
+            # Path C: ONLY send the caller's own unlabeled cards (never is_blunder, never dead spoilers!)
+            my_hand = []
+            if self.mode == "cards" and me and me.alive:
+                my_hand = [{"id": c["id"], "uci": c["uci"], "san": c["san"], "src": c["src"], "dst": c["dst"]} for c in me.hand]
+
+            last_drop_pub = None
+            if self.mode == "cards" and self.cards_last_drop:
+                last_drop_pub = {
+                    "pid": self.cards_last_drop["pid"],
+                    "name": self.cards_last_drop["name"],
+                    "count": len(self.cards_last_drop["cards"]),
                 }
 
             return {
@@ -783,12 +1377,10 @@ class Room:
                 "pull_paused": self.phase == "pull" and self.pull_pause_until > now,
                 "gun_remaining": len(self.gun_chambers),
                 "gun_live": sum(1 for c in self.gun_chambers if c),
-                "gun_live_total": self.gun_live_total,
-                "secret_blunder_count": len(self.secret_blunder_pids) if self.phase in ("confess", "accuse", "pull", "resolve") else 0,
-                "hidden_blunder_count": len(self.hidden_blunder_pids) if self.phase in ("accuse", "pull", "resolve") else 0,
+                "secret_blunder_count": len(self.secret_blunder_pids) if self.phase in ("confess", "accuse", "vote", "pull", "resolve") else 0,
                 "headline": self.headline,
                 "verdict_text": self.verdict_text,
-                "best_move_san": self.best_move_san if self.reveal_moves else None,
+                "best_move_san": self.best_move_san if (self.reveal_moves and self.mode != "cards") else None,
                 "played_white_san": self.played_white_san if self.reveal_moves else None,
                 "played_black_san": self.played_black_san if self.reveal_moves else None,
                 "resolve_ready": self.resolve_ready,
@@ -799,7 +1391,17 @@ class Room:
                 "events": self.events,
                 "me_pid": pid if me else None,
                 "is_host": bool(me and me.pid == self.host_pid),
-                "me_my_move": me.move_uci if (me and me.locked and not me.timed_out) else None,
+                "me_my_move": me.move_uci if (me and me.locked and not me.timed_out and self.mode != "cards") else None,
+                # Path C fields
+                "my_hand": my_hand,
+                "cards_last_drop": last_drop_pub,
+                "cards_pile_count": len(self.cards_pile) + (len(self.cards_last_drop["cards"]) if self.cards_last_drop else 0),
+                "cards_must_call": self.cards_must_call,
+                "cards_max_drop": self.cards_max_drop,
+                "cards_deck_safe_n": self.cards_deck_safe_n,
+                "cards_deck_blunder_n": self.cards_deck_blunder_n,
+                "cards_flip_result": self.cards_flip_result if self.phase in ("cards_flip", "pull", "resolve", "gameover") else None,
+                "cards_sneaked": self.cards_sneaked if self.phase in ("resolve", "gameover") else [],
             }
 
 
@@ -827,8 +1429,7 @@ def _ticker_loop() -> None:
 
 
 def _clean_name(raw: Any) -> str:
-    s = str(raw or "").strip()
-    s = "".join(ch for ch in s if ch.isprintable())
+    s = "".join(ch for ch in str(raw or "").strip() if ch.isprintable())
     return (s[:16] or "Player").strip()
 
 
@@ -852,9 +1453,8 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 16384:
             return {}
-        raw = self.rfile.read(length)
         try:
-            obj = json.loads(raw.decode("utf-8"))
+            obj = json.loads(self.rfile.read(length).decode("utf-8"))
             return obj if isinstance(obj, dict) else {}
         except Exception:
             return {}
@@ -891,7 +1491,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(room.snapshot_for(pid))
             return
 
-        # Serve static files
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
         if rel.startswith("static/"):
             rel = rel[len("static/"):]
@@ -917,7 +1516,7 @@ class Handler(BaseHTTPRequestHandler):
             _reap_rooms()
             with ROOMS_LOCK:
                 if len(ROOMS) >= MAX_ROOMS:
-                    self._send_json({"error": "Server is full right now. Try again shortly."}, HTTPStatus.SERVICE_UNAVAILABLE)
+                    self._send_json({"error": "Server is full right now."}, HTTPStatus.SERVICE_UNAVAILABLE)
                     return
                 code = _rand_room_code(set(ROOMS.keys()))
                 host = Player(pid=_rand_id(), name=_clean_name(body.get("name")))
@@ -941,7 +1540,6 @@ class Handler(BaseHTTPRequestHandler):
                 if len(room.players) >= MAX_PLAYERS:
                     self._send_json({"error": f"Room is full (max {MAX_PLAYERS} players)."}, HTTPStatus.CONFLICT)
                     return
-                # Disambiguate duplicate display names
                 existing_names = {p.name.lower() for p in room.players}
                 final_name = name
                 n = 2
@@ -967,9 +1565,13 @@ class Handler(BaseHTTPRequestHandler):
                 if p.pid != room.host_pid or room.phase != "lobby":
                     self._send_json({"error": "Only host can change settings in lobby."}, HTTPStatus.FORBIDDEN)
                     return
-                if body.get("mode") in ("liars", "shootout"):
-                    room.mode = body["mode"]
-                if body.get("turn_seconds") in (15, 20, 30):
+                if body.get("mode") in ("path_a", "liars", "cards", "shootout"):
+                    new_mode = body["mode"]
+                    if new_mode != room.mode:
+                        room.mode = new_mode
+                        if "turn_seconds" not in body:
+                            room.turn_seconds = 10 if new_mode == "path_a" else 20
+                if body.get("turn_seconds") in (10, 15, 20, 30):
                     room.turn_seconds = int(body["turn_seconds"])
                 if body.get("start_type") in ("middlegame", "opening"):
                     room.start_type = body["start_type"]
@@ -984,7 +1586,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
             elif path == "/api/move":
-                if room.phase != "thinking" or not p.alive or p.locked:
+                if room.mode == "cards" or room.phase != "thinking" or not p.alive or p.locked:
                     self._send_json({"error": "Cannot submit a move right now."}, HTTPStatus.CONFLICT)
                     return
                 uci = str(body.get("uci") or "").strip().lower()
@@ -1018,8 +1620,10 @@ class Handler(BaseHTTPRequestHandler):
                     p.haunt_target = target.pid
 
             elif path == "/api/slam":
-                if room.phase != "thinking" or not p.alive or p.locked:
-                    self._send_json({"error": "Can only slam while thinking."}, HTTPStatus.CONFLICT)
+                is_active_sim = room.phase == "thinking" and p.alive and not p.locked
+                is_active_cards = room.phase == "cards_turn" and p.alive and room.cards_active_pid == p.pid
+                if not (is_active_sim or is_active_cards):
+                    self._send_json({"error": "Can only slam while on the clock."}, HTTPStatus.CONFLICT)
                     return
                 if p.slam_used:
                     self._send_json({"error": "Already slammed once this turn."}, HTTPStatus.CONFLICT)
@@ -1033,6 +1637,34 @@ class Handler(BaseHTTPRequestHandler):
                 for g in ghosts:
                     g.haunt_target = None
                 room._emit("slam", f"{p.name} slammed the table!", {"pid": p.pid})
+
+            elif path == "/api/bait":
+                if room.phase != "vote" or not p.alive or p.pid in room.timed_out_pids:
+                    self._send_json({"error": "Can only arm Bait during voting."}, HTTPStatus.CONFLICT)
+                    return
+                if p.pid in room.hidden_blunder_pids:
+                    self._send_json({"error": "Only clean players can arm Bait here."}, HTTPStatus.BAD_REQUEST)
+                    return
+                if p.bait_left <= 0 or p.bait_armed:
+                    self._send_json({"error": "No Bait Token left."}, HTTPStatus.CONFLICT)
+                    return
+                p.bait_left -= 1
+                p.bait_armed = True
+
+            elif path == "/api/vote":
+                if room.phase != "vote" or not p.alive or p.pid in room.timed_out_pids:
+                    self._send_json({"error": "Not in vote phase."}, HTTPStatus.CONFLICT)
+                    return
+                if p.vote_target is not None:
+                    self._send_json({"error": "Already voted."}, HTTPStatus.CONFLICT)
+                    return
+                target_pid = str(body.get("target_pid") or "")
+                target = room.get_player(target_pid)
+                if not target or not target.alive or target.pid == p.pid or target.pid in room.timed_out_pids:
+                    self._send_json({"error": "Invalid suspect."}, HTTPStatus.BAD_REQUEST)
+                    return
+                p.vote_target = target_pid
+                room.tick(now)
 
             elif path == "/api/confess":
                 if room.phase != "confess" or not p.alive:
@@ -1058,6 +1690,18 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 room._resolve_accusation(now, target_pid)
 
+            elif path == "/api/cards_play":
+                msg = room.cards_play(p, body.get("card_ids") or [], bool(body.get("arm_bait")), now)
+                if msg:
+                    self._send_json({"error": msg}, HTTPStatus.BAD_REQUEST)
+                    return
+
+            elif path == "/api/cards_call":
+                msg = room.cards_call(p, now)
+                if msg:
+                    self._send_json({"error": msg}, HTTPStatus.BAD_REQUEST)
+                    return
+
             elif path == "/api/pull":
                 if room.phase != "pull" or room.pull_pause_until > now:
                     self._send_json({"error": "Not ready to pull."}, HTTPStatus.CONFLICT)
@@ -1071,10 +1715,13 @@ class Handler(BaseHTTPRequestHandler):
                 if p.pid != room.host_pid or room.phase != "resolve" or not room.resolve_ready:
                     self._send_json({"error": "Not ready for next turn."}, HTTPStatus.CONFLICT)
                     return
-                room._start_turn(now)
+                if room.mode == "cards":
+                    room._start_cards_hand(now)
+                else:
+                    room._start_turn(now)
 
             elif path == "/api/rematch":
-                if p.pid != room.host_pid or room.phase not in ("gameover", "resolve", "thinking", "confess", "accuse", "pull"):
+                if p.pid != room.host_pid or room.phase == "lobby":
                     self._send_json({"error": "Only host can return to lobby."}, HTTPStatus.FORBIDDEN)
                     return
                 room.return_to_lobby()
@@ -1082,6 +1729,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/leave":
                 was_bell = p.pid == room.bell_pid and room.phase == "accuse"
                 was_puller = bool(room.phase == "pull" and room.pull_queue and room.pull_queue[0]["pid"] == p.pid)
+                was_cards_active = p.pid == room.cards_active_pid and room.phase == "cards_turn"
+                was_last_drop = bool(room.cards_last_drop and room.cards_last_drop["pid"] == p.pid and room.phase == "cards_turn")
+                nxt_cards = room._next_cards_holder(p.pid) if was_cards_active else None
                 room.players = [x for x in room.players if x.pid != p.pid]
                 room.secret_blunder_pids = [x for x in room.secret_blunder_pids if x != p.pid]
                 room.hidden_blunder_pids = [x for x in room.hidden_blunder_pids if x != p.pid]
@@ -1101,9 +1751,21 @@ class Handler(BaseHTTPRequestHandler):
                     room._enter_resolve(now, "Bell-holder left the table.")
                 elif was_puller and room.pull_pause_until <= now:
                     room._enter_pull(now)
+                elif was_last_drop:
+                    room._enter_resolve(now, "Last dropper left — dealing fresh hand.")
+                elif was_cards_active:
+                    if nxt_cards and nxt_cards.pid != p.pid:
+                        room.cards_active_pid = nxt_cards.pid
+                        nxt_cards.clock_ms = CARDS_TURN_MS
+                    else:
+                        room._enter_resolve(now, "Active player left — dealing fresh hand.")
                 elif room.phase == "thinking":
                     room._check_snap()
                     room._maybe_finish_thinking()
+                elif room.phase == "vote":
+                    room.tick(now)
+                elif room.phase == "confess":
+                    room.tick(now)
                 self._send_json({"ok": True})
                 return
 
@@ -1120,8 +1782,7 @@ class Server(ThreadingHTTPServer):
 
 
 def start_background_ticker() -> None:
-    t = threading.Thread(target=_ticker_loop, daemon=True)
-    t.start()
+    threading.Thread(target=_ticker_loop, daemon=True).start()
 
 
 def main() -> None:
