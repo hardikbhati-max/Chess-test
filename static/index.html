@@ -82,8 +82,10 @@
           <div class="setting-group">
             <label for="sel-mode">Mode</label>
             <select id="sel-mode">
-              <option value="liars">The Liar's Table (bluffing, 3+)</option>
-              <option value="shootout">Instant Shootout (pure speed)</option>
+              <option value="path_a" selected>Path A: Group Vote Bluff (3+)</option>
+              <option value="liars">Path B: Classic Liar's Table (3+)</option>
+              <option value="cards">Path C: Move-Card Bluff (2+)</option>
+              <option value="shootout">Instant Shootout (2+, no lying)</option>
             </select>
             <p id="mode-desc" class="setting-hint"></p>
           </div>
@@ -92,8 +94,9 @@
             <div class="setting-group">
               <label for="sel-timer">Turn timer</label>
               <select id="sel-timer">
+                <option value="10" selected>10 sec</option>
                 <option value="15">15 sec</option>
-                <option value="20" selected>20 sec</option>
+                <option value="20">20 sec</option>
                 <option value="30">30 sec</option>
               </select>
             </div>
@@ -160,6 +163,7 @@
 
         <div class="board-wrap">
           <div id="board" class="board" role="grid" aria-label="Shared chess board, playing as White"></div>
+          <svg id="arrow-layer" class="arrow-layer" viewBox="0 0 800 800" aria-hidden="true"></svg>
           <div id="promo-overlay" class="promo-overlay hidden" role="dialog" aria-label="Choose promotion piece">
             <div class="promo-box">
               <span class="label-small">Promote pawn</span>
@@ -168,6 +172,7 @@
           </div>
         </div>
 
+        <div id="hand-tray" class="hand-tray hidden" aria-label="Your dealt move cards"></div>
         <p id="board-caption" class="board-caption">You play White. Click a piece, then a highlighted square to lock in.</p>
       </section>
 
@@ -200,7 +205,7 @@
             </svg>
           </div>
           <div class="revolver-info">
-            <span class="label-small">Shared Revolver</span>
+            <span id="gun-label" class="label-small">Shared Revolver</span>
             <strong id="gun-odds" class="gun-odds">1 live in 6 chambers</strong>
             <span id="gun-sub" class="gun-sub">Not spun between pulls. Adds 1 bullet after each death (max 3).</span>
           </div>
