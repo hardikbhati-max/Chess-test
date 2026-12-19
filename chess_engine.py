@@ -50,30 +50,19 @@ START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 # Curated tactical, roughly balanced middlegame positions (White to move).
 # Starting here keeps turns exciting right away instead of slow opening moves.
 MIDDLEGAME_FENS = [
-    # Sharp Sicilian-style clash
-    "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 4 9",
-    # Italian Game tension in the center
-    "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2PP1N2/PP3PPP/RNBQR1K1 w - - 0 8",
-    # Open Sicilian Najdorf-like battle
-    "r2q1rk1/1p1nbppp/p2ppn2/8/3NP1P1/2N1BP2/PPPQ3P/2KR1B1R w - - 1 11",
-    # Queen's Gambit Declined middlegame
-    "r2qr1k1/pp1nbppp/2p2n2/3p2B1/3P4/2NBPN2/PPQ2PPP/2R2RK1 w - - 6 12",
-    # Ruy Lopez closed center break
-    "r1bqr1k1/2p2ppp/p1np1n2/1pb1p3/4P3/1BP2N1P/PP1P1PP1/RNBQR1K1 w - - 2 10",
-    # French Defense pawn chain tension
-    "r1bq1rk1/pp2nppp/2n1p3/2ppP3/3P4/P1PB1N2/2P2PPP/R1BQ1RK1 w - - 1 9",
-    # Caro-Kann classical skirmish
-    "r2q1rk1/pp1nbppp/2p1pn2/3p1b2/3P4/2NBPN1P/PPPN1PP1/R2Q1RK1 w - - 3 10",
-    # King's Indian central strike
-    "r1bq1rk1/ppp1npbp/3p2p1/3Pp3/2P1P3/2N2N2/PP2BPPP/R1BQ1RK1 w - - 2 9",
-    # Scotch-style active pieces
-    "r1b2rk1/pppp1ppp/2n2q2/2b5/4P3/2N1B3/PPP1BPPP/R2Q1RK1 w - - 2 10",
-    # Dynamic opposite-wing maneuvering
-    "r2q1rk1/pbpn1ppp/1p1ppn2/8/2PP4/2N1PN2/PP2BPPP/R1BQ1RK1 w - - 0 9",
-    # English / symmetrical break
-    "r1bq1rk1/pp3ppp/2nppn2/2p5/2PP4/2N2NP1/PP2PPBP/R1BQ1RK1 w - - 0 8",
-    # Active middlegame with queens and rooks
-    "2r2rk1/pp1qbppp/2n1pn2/3p4/3P1B2/P1NBPN2/1PQ2PPP/2R2RK1 w - - 1 13",
+    # All 12 are legally reachable, balanced, tactical middlegames (White to move)
+    "r2q1rk1/1p1nbppp/p2pbn2/4p3/4P3/1NN1BP2/PPPQ2PP/2KR1B1R w - - 5 11",
+    "r2qk2r/pppbnppp/3p1b2/3P4/2BNR3/8/PP3PPP/R1BQ2K1 w kq - 2 13",
+    "r2q1rk1/pbpn1ppp/1p2pb2/8/3PN3/3B1N2/PPPQ1PPP/2KR3R w - - 2 11",
+    "r2qk2r/pp1nbpp1/2p1pn1p/7P/3P1B2/3Q1NN1/PPP2PP1/2KR3R w kq - 4 13",
+    "r3k2r/p1pp1pbp/b1p3pq/3nP3/2P2P2/1P2B1P1/P3Q2P/RN2KB1R w KQkq - 1 13",
+    "rn1q1rk1/p4ppp/1p2pn2/3b2B1/1bBP4/5N2/PP2NPPP/R2Q1RK1 w - - 4 12",
+    "r1b2rk1/1pq1bppp/p2ppn2/2n5/2PNP3/1PNBB3/P3QPPP/R4RK1 w - - 3 12",
+    "r4rk1/pppn1ppp/1q2pn2/4Nb2/2BP4/P1B5/1PP2PPP/R2Q1RK1 w - - 5 12",
+    "rn1q1rk1/pp3ppp/2pb4/8/2BP2b1/2P2N2/P4PPP/R1BQ1RK1 w - - 1 12",
+    "r2q1rk1/pp3pp1/2n2n1p/3p4/1b1P2bB/2NB1N2/PP3PPP/R2Q1RK1 w - - 1 12",
+    "r1bq1rk1/5ppp/2np4/p2Np1b1/R3P3/2P5/1PN2PPP/3QKB1R w K - 0 15",
+    "r1bqr1k1/p4pp1/2p2n1p/3p2B1/1b6/2NB1Q1P/PPP2PP1/R4RK1 w - - 0 13",
 ]
 
 
@@ -565,6 +554,11 @@ def is_blunder(best: EvalScore, after_move: EvalScore, threshold_cp: int = 300) 
     return False, f"-{max(0, drop) / 100.0:.1f} pawns"
 
 
+def eval_drop_cp(best: EvalScore, after_move: EvalScore) -> int:
+    """Non-negative centipawn drop (large values when giving up or walking into mate)."""
+    return max(0, best.sort_key() - after_move.sort_key())
+
+
 # --- Lightweight pure-Python fallback evaluator (used only when Stockfish is absent) ---
 
 PIECE_VAL = {EMPTY: 0, PAWN: 100, KNIGHT: 320, BISHOP: 330, ROOK: 500, QUEEN: 900, KING: 20000}
@@ -675,6 +669,17 @@ class FallbackEngine:
                 alpha = val
         return best_m.to_uci(), _score_to_eval(best_raw)
 
+    def evaluate_all(self, fen: str, movetime_ms: int = 500, depth: int = 10) -> Dict[str, EvalScore]:
+        b = Board(fen)
+        moves = b.legal_moves()
+        out: Dict[str, EvalScore] = {}
+        for m in moves:
+            st = b.push_undo(m)
+            val = -_alphabeta(b, 0, -1000000, 1000000, 1)
+            b.pop_undo(m, st)
+            out[m.to_uci()] = _score_to_eval(val)
+        return out
+
 
 class StockfishEngine:
     name = "stockfish"
@@ -683,6 +688,7 @@ class StockfishEngine:
         self.path = path
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._multipv: int = 1
         self._start()
 
     def _start(self) -> None:
@@ -699,8 +705,18 @@ class StockfishEngine:
         self._read_until("uciok", timeout=5.0)
         self._send("setoption name Threads value 1")
         self._send("setoption name Hash value 16")
+        self._send("setoption name MultiPV value 1")
+        self._multipv = 1
         self._send("isready")
         self._read_until("readyok", timeout=5.0)
+
+    def _set_multipv(self, n: int) -> None:
+        n = max(1, min(60, n))
+        if n != self._multipv:
+            self._send(f"setoption name MultiPV value {n}")
+            self._send("isready")
+            self._read_until("readyok", timeout=5.0)
+            self._multipv = n
 
     def _close(self) -> None:
         if self._proc is not None:
@@ -736,6 +752,7 @@ class StockfishEngine:
                 try:
                     if self._proc is None or self._proc.poll() is not None:
                         self._start()
+                    self._set_multipv(1)
                     self._send(f"position fen {fen}")
                     self._send(f"go depth {depth} movetime {movetime_ms}")
                     lines = self._read_until("bestmove", timeout=max(3.0, movetime_ms / 1000.0 + 3.0))
@@ -764,6 +781,47 @@ class StockfishEngine:
                     if attempt == 1:
                         return FallbackEngine().evaluate(fen)
             return FallbackEngine().evaluate(fen)
+
+    def evaluate_all(self, fen: str, movetime_ms: int = 650, depth: int = 10) -> Dict[str, EvalScore]:
+        legal = [m.to_uci() for m in Board(fen).legal_moves()]
+        if not legal:
+            return {}
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    if self._proc is None or self._proc.poll() is not None:
+                        self._start()
+                    self._set_multipv(len(legal))
+                    self._send(f"position fen {fen}")
+                    self._send(f"go depth {depth} movetime {movetime_ms}")
+                    lines = self._read_until("bestmove", timeout=max(4.0, movetime_ms / 1000.0 + 4.0))
+                    # Track score at highest depth seen for each root move
+                    by_move: Dict[str, Tuple[int, EvalScore]] = {}
+                    for line in lines:
+                        if not (line.startswith("info ") and " score " in line and " pv " in line):
+                            continue
+                        toks = line.split()
+                        try:
+                            d_idx = toks.index("depth")
+                            d_val = int(toks[d_idx + 1])
+                            s_idx = toks.index("score")
+                            kind = toks[s_idx + 1]
+                            s_val = int(toks[s_idx + 2])
+                            pv_idx = toks.index("pv")
+                            uci = toks[pv_idx + 1]
+                            sc = EvalScore(cp=s_val) if kind == "cp" else (EvalScore(mate=s_val) if kind == "mate" else None)
+                            if sc is not None and (uci not in by_move or d_val >= by_move[uci][0]):
+                                by_move[uci] = (d_val, sc)
+                        except (ValueError, IndexError):
+                            pass
+                    self._set_multipv(1)
+                    if len(by_move) >= min(4, len(legal)):
+                        return {u: sc for u, (_, sc) in by_move.items()}
+                except Exception:
+                    self._close()
+                    if attempt == 1:
+                        return FallbackEngine().evaluate_all(fen)
+            return FallbackEngine().evaluate_all(fen)
 
 
 def find_stockfish_path() -> Optional[str]:
