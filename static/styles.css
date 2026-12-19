@@ -653,6 +653,110 @@ kbd {
 }
 .promo-btn:hover { background: var(--brass-hover); }
 
+.arrow-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.hand-tray {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.move-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  transition: transform 0.1s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+.move-card:hover:not(:disabled) {
+  background: var(--surface-2);
+  transform: translateY(-2px);
+}
+.move-card.selected {
+  background: hsla(38, 48%, 32%, 0.28);
+  border-color: var(--brass);
+  transform: translateY(-3px);
+}
+.move-card.readonly { opacity: 0.72; cursor: default; }
+.move-card.readonly:hover { transform: none; background: var(--surface); border-color: var(--line-strong); opacity: 1; }
+.card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: 14px;
+}
+.card-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.card-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.flip-list {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.flip-chip {
+  padding: 7px 11px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--line-strong);
+}
+.flip-chip.safe { background: var(--sage-bg); color: hsl(142, 38%, 68%); }
+.flip-chip.blunder { background: var(--crimson-bg); color: var(--crimson-bright); }
+
+.bait-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  cursor: pointer;
+}
+.bait-toggle.armed {
+  background: hsla(38, 50%, 34%, 0.22);
+  border-color: var(--brass);
+  color: var(--brass);
+}
+.pile-banner {
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+
 /* --- Right Column Panels --- */
 .side-col {
   display: flex;
@@ -836,4 +940,5 @@ kbd {
   .topbar-right { flex-wrap: nowrap; }
   .brand-mini { font-size: 14px; }
   .engine-tag, .topbar .sep { display: none; }
+  .hand-tray { max-width: min(94vw, 460px); margin: 10px auto 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
