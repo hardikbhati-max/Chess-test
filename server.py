@@ -714,7 +714,7 @@ class Room:
         for p in self.players:
             p.hand = []
             p.hand_safe = not p.alive
-            p.clock_ms = CARDS_TURN_MS
+            p.clock_ms = float(self.turn_seconds * 1000)
             p.slam_used = False
             p.slam_shield_until = 0.0
             p.timed_out = False
@@ -922,7 +922,7 @@ class Room:
             nxt = holders[0]
             self.cards_active_pid = nxt.pid
             self.cards_must_call = True
-            nxt.clock_ms = CARDS_TURN_MS
+            nxt.clock_ms = float(self.turn_seconds * 1000)
             self.headline = f"Last hand! {nxt.name} must call LIAR! on {p.name}."
             return None
         nxt = self._next_cards_holder(p.pid)
@@ -931,7 +931,7 @@ class Room:
             return None
         self.cards_active_pid = nxt.pid
         self.cards_must_call = False
-        nxt.clock_ms = CARDS_TURN_MS
+        nxt.clock_ms = float(self.turn_seconds * 1000)
         self.headline = f"{nxt.name}'s turn — drop 1–{self.cards_max_drop} or call LIAR!"
         return None
 
@@ -1204,7 +1204,7 @@ class Room:
                     self.phase = "cards_turn"
                     ap = self.get_player(self.cards_active_pid or "")
                     if ap:
-                        ap.clock_ms = CARDS_TURN_MS
+                        ap.clock_ms = float(self.turn_seconds * 1000)
                         self.headline = f"{ap.name}'s turn — drop 1–{self.cards_max_drop} as \"ALL SAFE\"."
 
             elif self.phase == "cards_turn":
@@ -1570,8 +1570,8 @@ class Handler(BaseHTTPRequestHandler):
                     if new_mode != room.mode:
                         room.mode = new_mode
                         if "turn_seconds" not in body:
-                            room.turn_seconds = 10 if new_mode == "path_a" else 20
-                if body.get("turn_seconds") in (10, 15, 20, 30):
+                            room.turn_seconds = 10 if new_mode == "path_a" else (30 if new_mode == "cards" else 20)
+                if body.get("turn_seconds") in (10, 15, 20, 30, 45, 60):
                     room.turn_seconds = int(body["turn_seconds"])
                 if body.get("start_type") in ("middlegame", "opening"):
                     room.start_type = body["start_type"]
@@ -1756,7 +1756,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif was_cards_active:
                     if nxt_cards and nxt_cards.pid != p.pid:
                         room.cards_active_pid = nxt_cards.pid
-                        nxt_cards.clock_ms = CARDS_TURN_MS
+                        nxt_cards.clock_ms = float(room.turn_seconds * 1000)
                     else:
                         room._enter_resolve(now, "Active player left — dealing fresh hand.")
                 elif room.phase == "thinking":
