@@ -495,10 +495,10 @@
     const isHost = state.is_host;
     const isCards = state.mode === "cards";
     $("sel-mode").value = state.mode;
-    $("sel-timer").value = isCards ? "10" : String(state.turn_seconds);
+    $("sel-timer").value = String(state.turn_seconds);
     $("sel-start").value = isCards ? "middlegame" : state.start_type;
     $("sel-mode").disabled = !isHost;
-    $("sel-timer").disabled = !isHost || isCards;
+    $("sel-timer").disabled = !isHost;
     $("sel-start").disabled = !isHost || isCards;
     $("mode-desc").textContent = MODE_DESCS[state.mode] || "";
 
