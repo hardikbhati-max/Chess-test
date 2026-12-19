@@ -2,8 +2,9 @@
   "use strict";
 
   const FILES = "abcdefgh";
+  const CARD_COLORS = ["#e0b45c", "#6fa8c7", "#d4845a", "#85b87a"];
 
-  // Crisp Staunton-style inline SVGs (no OS emoji glitches, razor sharp on retina)
+  // Crisp Staunton-style inline SVGs (no OS emoji glitches, sharp on retina)
   const PIECE_SVG = (() => {
     const wFill = "#f4efe4", wStroke = "#1d1814";
     const bFill = "#1c1815", bStroke = "#6d6354", bTrim = "#d8cdb9";
@@ -24,7 +25,20 @@
     };
   })();
 
-  // --- Synthesized Web Audio SFX (zero external audio files) ---
+  const MODE_LABELS = {
+    path_a: "Path A · Group Vote",
+    liars: "Path B · Classic Bell",
+    cards: "Path C · Move Cards",
+    shootout: "Instant Shootout",
+  };
+  const MODE_DESCS = {
+    path_a: "Everyone picks any move at once (no Confess). Weakest move becomes the liar on quiet turns. Argue for 15s and vote together — plus 1 Bait Token each.",
+    liars: "Original bluff mode: Confess on a fresh 1-in-6 gun, or lie and face the rotating Desk Bell. Quiet turns tighten the blunder line (3 → 2 → 1 → 0.5 pawns).",
+    cards: "Bluff with 4 dealt unlabeled chess moves from a hidden 20-move deck (8 safe, 12 blunders). Drop 1–3 face down as \"safe\" or yell LIAR! Works with 2+ players.",
+    shootout: "No lying — anyone who blunders pulls the shared revolver right away. Quiet turns tighten the blunder line.",
+  };
+
+  // --- Synthesized Web Audio SFX ---
   const SFX = (() => {
     let ctx = null;
     let muted = false;
@@ -74,8 +88,9 @@
     return {
       isMuted: () => muted,
       toggle: () => { muted = !muted; return muted; },
-      move: () => { tone(240, 0.06, "triangle", 0.12, 130); },
-      tick: (fast) => { tone(fast ? 980 : 720, 0.03, "square", fast ? 0.05 : 0.03); },
+      move: () => tone(240, 0.06, "triangle", 0.12, 130),
+      drop: () => { tone(190, 0.07, "triangle", 0.15, 105); noise(0.03, 0.08, 1200); },
+      tick: (fast) => tone(fast ? 980 : 720, 0.03, "square", fast ? 0.05 : 0.03),
       snap: () => { tone(520, 0.12, "triangle", 0.16, 260); tone(1040, 0.18, "sine", 0.1, 780); },
       bell: () => { tone(1320, 0.7, "sine", 0.16); tone(2640, 0.45, "sine", 0.06); },
       slam: () => { tone(110, 0.22, "sine", 0.28, 38); noise(0.18, 0.3, 420); },
@@ -90,13 +105,18 @@
   let state = null;
   let stateAt = performance.now();
   let selectedSq = null;
-  let pendingPromo = null; // {src, dst, options}
+  let pendingPromo = null;
+  let selectedCardIds = new Set();
+  let hoveredCardId = null;
+  let cardsBaitToggle = false;
   let lastEventSeq = 0;
   let cylAngle = 0;
   let pollTimer = null;
   let lastTickWhole = -1;
   let lastActionKey = "";
   let lastSeatsKey = "";
+  let lastHandKey = "";
+  let lastArrowKey = "";
   const sqEls = [];
 
   const $ = (id) => document.getElementById(id);
@@ -107,6 +127,14 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function sqCenter(sq) {
+    return [(sq & 7) * 100 + 50, (sq >> 3) * 100 + 50];
+  }
+
+  function sqName(sq) {
+    return FILES[sq & 7] + (8 - (sq >> 3));
   }
 
   async function api(path, body = null) {
@@ -145,19 +173,17 @@
   function setSession(code, pid) {
     roomCode = code;
     playerId = pid;
+    const url = new URL(window.location.href);
     if (code && pid) {
       sessionStorage.setItem("br_room", code);
       sessionStorage.setItem("br_pid", pid);
-      const url = new URL(window.location.href);
       url.searchParams.set("room", code);
-      window.history.replaceState({}, "", url.toString());
     } else {
       sessionStorage.removeItem("br_room");
       sessionStorage.removeItem("br_pid");
-      const url = new URL(window.location.href);
       url.searchParams.delete("room");
-      window.history.replaceState({}, "", url.toString());
     }
+    window.history.replaceState({}, "", url.toString());
   }
 
   function parseFenBoard(fen) {
@@ -214,7 +240,7 @@
 
   function canMoveNow() {
     const me = myPlayer();
-    return Boolean(state && state.phase === "thinking" && me && me.alive && !me.locked);
+    return Boolean(state && state.mode !== "cards" && state.phase === "thinking" && me && me.alive && !me.locked);
   }
 
   function onSquareClick(sq) {
@@ -232,7 +258,6 @@
         return;
       }
       if (opts.length > 1) {
-        // Pawn promotion
         openPromo(opts);
         return;
       }
@@ -289,9 +314,7 @@
     const pieces = parseFenBoard(state.fen);
     const legalTargets = new Map();
     if (selectedSq !== null && canMoveNow()) {
-      for (const m of state.legal_moves[String(selectedSq)] || []) {
-        legalTargets.set(m.dst, true);
-      }
+      for (const m of state.legal_moves[String(selectedSq)] || []) legalTargets.set(m.dst, true);
     } else if (!canMoveNow()) {
       selectedSq = null;
     }
@@ -322,34 +345,136 @@
     }
   }
 
+  function renderArrows() {
+    const svg = $("arrow-layer");
+    let items = [];
+    if (state && state.mode === "cards") {
+      if ((state.phase === "cards_flip" || state.phase === "pull") && state.cards_flip_result) {
+        items = state.cards_flip_result.cards.map((c, idx) => ({
+          id: `f${idx}`,
+          src: c.src,
+          dst: c.dst,
+          color: c.is_blunder ? "#d94336" : "#5ea872",
+          opacity: 0.92,
+          width: 18,
+        }));
+      } else if ((state.phase === "cards_peek" || state.phase === "cards_turn") && state.my_hand.length) {
+        items = state.my_hand.map((c, idx) => {
+          const isSel = selectedCardIds.has(c.id);
+          const isHov = hoveredCardId === c.id;
+          let opacity = 0.68;
+          if (hoveredCardId) opacity = isHov ? 0.98 : 0.22;
+          else if (selectedCardIds.size > 0) opacity = isSel ? 0.96 : 0.28;
+          return {
+            id: c.id,
+            src: c.src,
+            dst: c.dst,
+            color: CARD_COLORS[idx % CARD_COLORS.length],
+            opacity,
+            width: isSel || isHov ? 20 : 14,
+            order: isHov ? 2 : (isSel ? 1 : 0),
+          };
+        }).sort((a, b) => a.order - b.order);
+      }
+    }
+    const key = JSON.stringify(items);
+    if (key === lastArrowKey) return;
+    lastArrowKey = key;
+
+    if (!items.length) {
+      svg.innerHTML = "";
+      return;
+    }
+    let defs = "<defs>";
+    let body = "";
+    items.forEach((it, idx) => {
+      const [x1, y1] = sqCenter(it.src);
+      const [x2, y2] = sqCenter(it.dst);
+      const dx = x2 - x1, dy = y2 - y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len, uy = dy / len;
+      const sx = x1 + ux * 16;
+      const sy = y1 + uy * 16;
+      const ex = x2 - ux * 28;
+      const ey = y2 - uy * 28;
+      const mid = `ah_${idx}`;
+      defs += `<marker id="${mid}" markerWidth="4" markerHeight="4" refX="2.2" refY="2" orient="auto"><polygon points="0 0, 4 2, 0 4" fill="${it.color}"/></marker>`;
+      body += `<line x1="${sx}" y1="${sy}" x2="${ex}" y2="${ey}" stroke="${it.color}" stroke-width="${it.width}" stroke-linecap="round" opacity="${it.opacity}" marker-end="url(#${mid})"/>`;
+    });
+    defs += "</defs>";
+    svg.innerHTML = defs + body;
+  }
+
+  function renderHandTray() {
+    const tray = $("hand-tray");
+    const me = myPlayer();
+    const show = Boolean(state && state.mode === "cards" && me && me.alive && ["cards_peek", "cards_turn", "cards_flip", "pull"].includes(state.phase) && state.my_hand.length > 0);
+    tray.classList.toggle("hidden", !show);
+    if (!show) {
+      lastHandKey = "";
+      return;
+    }
+    const validIds = new Set(state.my_hand.map((c) => c.id));
+    for (const cid of [...selectedCardIds]) if (!validIds.has(cid)) selectedCardIds.delete(cid);
+
+    const canSelect = state.phase === "cards_turn" && me.is_cards_active && !state.cards_must_call;
+    const key = JSON.stringify({
+      h: state.my_hand.map((c) => c.id),
+      s: [...selectedCardIds],
+      cs: canSelect,
+    });
+    if (key === lastHandKey) return;
+    lastHandKey = key;
+
+    tray.innerHTML = "";
+    state.my_hand.forEach((c, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "move-card" + (selectedCardIds.has(c.id) ? " selected" : "") + (!canSelect ? " readonly" : "");
+      btn.setAttribute("aria-disabled", String(!canSelect));
+      const col = CARD_COLORS[idx % CARD_COLORS.length];
+      btn.innerHTML = `
+        <span class="card-top"><span class="card-dot" style="background:${col}"></span>${esc(c.san)}</span>
+        <span class="card-sub">${sqName(c.src)} → ${sqName(c.dst)}</span>
+      `;
+      btn.addEventListener("mouseenter", () => { hoveredCardId = c.id; renderArrows(); });
+      btn.addEventListener("mouseleave", () => { if (hoveredCardId === c.id) hoveredCardId = null; renderArrows(); });
+      btn.addEventListener("click", () => {
+        if (!canSelect) return;
+        if (selectedCardIds.has(c.id)) {
+          selectedCardIds.delete(c.id);
+        } else if (selectedCardIds.size < state.cards_max_drop) {
+          selectedCardIds.add(c.id);
+        } else {
+          showToast(`You can drop at most ${state.cards_max_drop} cards.`);
+          return;
+        }
+        if (state.my_hand.length - selectedCardIds.size < 1) cardsBaitToggle = false;
+        SFX.move();
+        lastHandKey = "";
+        lastActionKey = "";
+        renderHandTray();
+        renderArrows();
+        renderActionPanel();
+      });
+      tray.appendChild(btn);
+    });
+  }
+
   function processEvents(events) {
     if (!events || !events.length) return;
     for (const ev of events) {
       if (ev.seq <= lastEventSeq) continue;
       lastEventSeq = ev.seq;
-      if (ev.kind === "snap") {
-        SFX.snap();
-        flash("snap");
-        showToast(ev.text, "slam");
-      } else if (ev.kind === "slam") {
-        SFX.slam();
-        shakeStage();
-        showToast(ev.text, "slam");
-      } else if (ev.kind === "tighten") {
-        SFX.snap();
-        showToast(ev.text, "slam");
-      } else if (ev.kind === "bell") {
-        SFX.bell();
-      } else if (ev.kind === "click") {
-        SFX.click();
-        cylAngle += 60;
-        $("cylinder-svg").style.transform = `rotate(${cylAngle}deg)`;
+      if (ev.kind === "snap") { SFX.snap(); flash("snap"); showToast(ev.text, "slam"); }
+      else if (ev.kind === "tighten") { SFX.snap(); showToast(ev.text, "slam"); }
+      else if (ev.kind === "drop") { SFX.drop(); showToast(ev.text); }
+      else if (ev.kind === "slam") { SFX.slam(); shakeStage(); showToast(ev.text, "slam"); }
+      else if (ev.kind === "bell") { SFX.bell(); }
+      else if (ev.kind === "click") {
+        SFX.click(); cylAngle += 60; $("cylinder-svg").style.transform = `rotate(${cylAngle}deg)`;
       } else if (ev.kind === "bang") {
-        SFX.bang();
-        flash("bang");
-        shakeStage();
-        cylAngle += 180;
-        $("cylinder-svg").style.transform = `rotate(${cylAngle}deg)`;
+        SFX.bang(); flash("bang"); shakeStage(); cylAngle += 180; $("cylinder-svg").style.transform = `rotate(${cylAngle}deg)`;
         showToast(ev.text, "danger");
       }
     }
@@ -360,8 +485,7 @@
     $("lobby-count").textContent = String(state.players.length);
     $("lobby-engine-tag").textContent = state.engine === "stockfish" ? "Engine: Stockfish" : "Engine: Local fallback";
 
-    const ul = $("lobby-players");
-    ul.innerHTML = state.players.map((p) => `
+    $("lobby-players").innerHTML = state.players.map((p) => `
       <li>
         <span>${esc(p.name)}${p.is_self ? " <span class='label-small'>(you)</span>" : ""}</span>
         ${p.is_host ? "<span class='tag-mini'>Host</span>" : ""}
@@ -369,22 +493,22 @@
     `).join("");
 
     const isHost = state.is_host;
+    const isCards = state.mode === "cards";
     $("sel-mode").value = state.mode;
-    $("sel-timer").value = String(state.turn_seconds);
-    $("sel-start").value = state.start_type;
+    $("sel-timer").value = isCards ? "10" : String(state.turn_seconds);
+    $("sel-start").value = isCards ? "middlegame" : state.start_type;
     $("sel-mode").disabled = !isHost;
-    $("sel-timer").disabled = !isHost;
-    $("sel-start").disabled = !isHost;
-
-    $("mode-desc").textContent = state.mode === "liars"
-      ? "Blunders stay secret (only total count, piece type & time left show). Confess on a fresh 1-in-6 gun, or lie and argue."
-      : "No lying — anyone who blunders pulls the shared revolver right away. Quiet turns tighten the blunder line (3 → 2 → 1 → 0.5 pawns).";
+    $("sel-timer").disabled = !isHost || isCards;
+    $("sel-start").disabled = !isHost || isCards;
+    $("mode-desc").textContent = MODE_DESCS[state.mode] || "";
 
     let note = "";
     if (state.players.length < 2) {
       note = "Share the invite link or 4-letter code above — need at least 2 players to start.";
-    } else if (state.mode === "liars" && state.players.length === 2) {
-      note = "With 2 players, Liar's Table plays as Instant Shootout (bluffing needs 3+ players so you can't instantly tell who blundered).";
+    } else if ((state.mode === "liars" || state.mode === "path_a") && state.players.length === 2) {
+      note = "With 2 players, this mode plays as Instant Shootout (group lying needs 3+). Pick Path C: Move-Card Bluff if you want to bluff 1v1!";
+    } else if (isCards && state.players.length >= 5) {
+      note = "With 5+ players, Path C uses 3 cards per hand and a personal 5-chamber gun to keep matches snappy (2–4 players is the sweet spot).";
     }
     $("lobby-note").textContent = note;
 
@@ -395,21 +519,46 @@
 
   function renderRevolver() {
     const holes = $("cyl-chambers").querySelectorAll(".cyl-hole");
+    const me = myPlayer();
+    const isCards = state.mode === "cards";
+    const ap = state.active_pull;
+
+    if (ap && ap.gun === "fresh") {
+      holes.forEach((h) => { h.classList.remove("spent", "hot"); });
+      $("gun-label").textContent = "Confess Revolver";
+      $("gun-odds").textContent = "Fresh gun: 1 live in 6";
+      $("gun-sub").textContent = `Shared revolver stays at ${state.gun_live} live in ${state.gun_remaining}.`;
+      return;
+    }
+
+    if (isCards) {
+      const target = (ap && state.players.find((p) => p.pid === ap.pid)) || me;
+      const rem = target ? target.personal_rem : 6;
+      const live = target ? target.personal_live : 1;
+      const total = state.players.length >= 5 ? 5 : 6;
+      const spent = Math.max(0, total - rem);
+      holes.forEach((h, idx) => {
+        h.style.opacity = idx >= total ? "0.1" : "";
+        h.classList.toggle("spent", idx < spent);
+        h.classList.toggle("hot", idx >= spent && idx < total && rem <= live * 2);
+      });
+      $("gun-label").textContent = target && !target.is_self ? `${target.name}'s Revolver` : "Your Revolver";
+      $("gun-odds").textContent = `${live} live in ${rem} ${rem === 1 ? "chamber" : "chambers"}`;
+      $("gun-sub").textContent = "Personal gun (never spun). Each player carries their own.";
+      return;
+    }
+
     const rem = state.gun_remaining;
     const spent = Math.max(0, 6 - rem);
     const live = state.gun_live;
     holes.forEach((h, idx) => {
+      h.style.opacity = "";
       h.classList.toggle("spent", idx < spent);
       h.classList.toggle("hot", idx >= spent && rem <= live * 2);
     });
-    const isFreshPull = state.active_pull && state.active_pull.gun === "fresh";
-    if (isFreshPull) {
-      $("gun-odds").textContent = "Fresh gun: 1 live in 6";
-      $("gun-sub").textContent = `Shared revolver stays at ${live} live in ${rem}.`;
-    } else {
-      $("gun-odds").textContent = `${live} live in ${rem} ${rem === 1 ? "chamber" : "chambers"}`;
-      $("gun-sub").textContent = "Not spun between pulls. Adds 1 bullet after each death (max 3).";
-    }
+    $("gun-label").textContent = "Shared Revolver";
+    $("gun-odds").textContent = `${live} live in ${rem} ${rem === 1 ? "chamber" : "chambers"}`;
+    $("gun-sub").textContent = "Not spun between pulls. Adds 1 bullet after each death (max 3).";
   }
 
   function renderActionPanel() {
@@ -419,19 +568,26 @@
       evaluating: "Checking moves",
       confess: "Confess or Lie",
       accuse: "Ring the Bell",
+      vote: "Group Vote",
+      cards_peek: "Inspect Hand",
+      cards_turn: "Play or Call LIAR!",
+      cards_flip: "Flipping Cards",
       pull: "Pull the Trigger",
-      resolve: "Turn Result",
+      resolve: state.mode === "cards" ? "Hand Over" : "Turn Result",
       gameover: "Match Over",
     };
     $("phase-label").textContent = phaseNames[state.phase] || state.phase;
     $("action-headline").textContent = state.headline || (state.phase === "thinking" ? "Pick a safe move." : "");
 
     const secretEl = $("self-secret");
-    if (me && me.alive && state.phase in { confess: 1, accuse: 1, pull: 1 } && state.effective_mode === "liars" && !me.timed_out) {
+    const showSecretBanner = me && me.alive && state.mode !== "cards" &&
+      ["confess", "accuse", "vote", "pull"].includes(state.phase) &&
+      state.effective_mode !== "shootout" && !me.timed_out;
+    if (showSecretBanner) {
       secretEl.classList.remove("hidden", "safe", "blunder");
       if (me.is_blunder) {
         secretEl.classList.add("blunder");
-        secretEl.textContent = `Only you see this: YOU BLUNDERED (${me.move_san} — ${me.blunder_reason})`;
+        secretEl.textContent = `Only you see this: YOU ARE THE LIAR (${me.move_san} — ${me.blunder_reason})`;
       } else {
         secretEl.classList.add("safe");
         secretEl.textContent = `Only you see this: YOU ARE SAFE (${me.move_san})`;
@@ -440,26 +596,19 @@
       secretEl.classList.add("hidden");
     }
 
-    // Avoid rebuilding action buttons every poll unless content state changed
     const actionKey = JSON.stringify({
-      p: state.phase,
-      t: state.turn_num,
-      c: me ? me.confess_choice : null,
-      bl: me ? me.is_blunder : null,
-      to: me ? me.timed_out : null,
-      al: me ? me.alive : null,
-      ap: state.active_pull,
-      ls: state.last_shot,
-      pp: state.pull_paused,
-      rr: state.resolve_ready,
-      pw: state.played_white_san,
-      pb: state.played_black_san,
-      bm: state.best_move_san,
-      br: state.board_reset_msg,
-      ih: state.is_host,
-      sb: state.secret_blunder_count,
-      bc: state.blunder_cp,
-      cs: state.clean_streak,
+      p: state.phase, t: state.turn_num, m: state.mode,
+      c: me ? me.confess_choice : null, bl: me ? me.is_blunder : null,
+      to: me ? me.timed_out : null, al: me ? me.alive : null,
+      vt: me ? me.vote_target : null, ba: me ? me.bait_armed : null, bleft: me ? me.bait_left : 0,
+      ap: state.active_pull, ls: state.last_shot, pp: state.pull_paused,
+      rr: state.resolve_ready, pw: state.played_white_san, pb: state.played_black_san,
+      bm: state.best_move_san, br: state.board_reset_msg, ih: state.is_host,
+      bc: state.blunder_cp, cs: state.clean_streak,
+      ca: me ? me.is_cards_active : false, cld: state.cards_last_drop,
+      cmc: state.cards_must_call, cfr: state.cards_flip_result,
+      sel: [...selectedCardIds], cbt: cardsBaitToggle, hlen: state.my_hand.length,
+      snk: state.cards_sneaked,
     });
     if (actionKey === lastActionKey) return;
     lastActionKey = actionKey;
@@ -469,23 +618,137 @@
 
     if (state.phase === "thinking") {
       if (me && !me.alive) {
-        body.innerHTML = `<p class="move-recap">You are a ghost. Click <strong>Haunt</strong> on a living player below to make their clock tick faster.</p>`;
+        body.innerHTML = `<p class="move-recap">You are a ghost. Click <strong>Haunt</strong> on a living player below to speed up their clock.</p>`;
       } else {
         const pawns = ((state.blunder_cp || 300) / 100).toFixed(1).replace(/\.0$/, "");
         const tightNote = state.clean_streak > 0 ? " <strong>(Tightened after clean turns!)</strong>" : "";
-        body.innerHTML = `<p class="move-recap">Blunder line: <strong>${pawns}+ pawns</strong> (or walking into mate).${tightNote} Half locked in snaps everyone else to <strong>6s</strong>.</p>`;
+        const extra = state.mode === "path_a" ? " If nobody blunders, the weakest move is picked as the liar." : "";
+        body.innerHTML = `<p class="move-recap">Blunder line: <strong>${pawns}+ pawns</strong> (or mate).${tightNote}${extra} Half locked in drops clocks to <strong>6s</strong>.</p>`;
       }
       return;
     }
 
     if (state.phase === "evaluating") {
-      body.innerHTML = `<p class="move-recap">Comparing every locked move against the engine…</p>`;
+      body.innerHTML = `<p class="move-recap">${state.mode === "cards" ? "Picking 8 safe & 12 blunder moves from this board…" : "Comparing every locked move against the engine…"}</p>`;
       return;
     }
 
+    // --- Path A: Group Vote ---
+    if (state.phase === "vote") {
+      if (me && me.alive && !me.timed_out) {
+        if (!me.is_blunder && (me.bait_left > 0 || me.bait_armed)) {
+          const bBtn = document.createElement("button");
+          bBtn.type = "button";
+          bBtn.className = me.bait_armed ? "btn btn-primary btn-full btn-sm" : "btn btn-secondary btn-full btn-sm";
+          bBtn.style.marginBottom = "10px";
+          bBtn.disabled = me.bait_armed;
+          bBtn.textContent = me.bait_armed
+            ? "Bait Trap ARMED — act suspicious! (If voted, everyone else pulls)"
+            : "Arm Bait Trap (1 left) — if voted out, everyone else pulls 1";
+          bBtn.addEventListener("click", () => sendAction("/api/bait", {}));
+          body.appendChild(bBtn);
+        }
+        const p = document.createElement("p");
+        p.className = "move-recap";
+        if (me.vote_target) {
+          const tName = state.players.find((x) => x.pid === me.vote_target)?.name || "suspect";
+          p.innerHTML = `You pointed at <strong>${esc(tName)}</strong>. Waiting for everyone else…`;
+        } else {
+          p.innerHTML = `No confessing! Talk it out and click <strong>POINT</strong> on a suspect below. Liar caught = pulls twice. Innocent = wrong voters pull once.`;
+        }
+        body.appendChild(p);
+      } else {
+        body.innerHTML = `<p class="move-recap">The living players are arguing and voting…</p>`;
+      }
+      return;
+    }
+
+    // --- Path C: Move-Card Bluff ---
+    if (state.phase === "cards_peek") {
+      body.innerHTML = `<p class="move-recap">Hidden deck: <strong>${state.cards_deck_safe_n} safe</strong> &amp; <strong>${state.cards_deck_blunder_n} blunders</strong> (no labels). Hover or study your arrows before the first turn starts.</p>`;
+      return;
+    }
+
+    if (state.phase === "cards_turn") {
+      if (state.cards_last_drop) {
+        const d = state.cards_last_drop;
+        body.innerHTML += `<div class="pile-banner">On the table: <strong>${esc(d.name)}</strong> dropped <strong>${d.count} ${d.count === 1 ? "card" : "cards"}</strong> claiming <em>"ALL SAFE"</em>.</div>`;
+      } else {
+        body.innerHTML += `<div class="pile-banner">Deck: <strong>${state.cards_deck_safe_n} safe</strong> / <strong>${state.cards_deck_blunder_n} blunders</strong>. Table is empty — first drop!</div>`;
+      }
+      if (me && me.alive && me.is_cards_active) {
+        const count = selectedCardIds.size;
+        const canBait = !state.cards_must_call && me.bait_left > 0 && count >= 1 && (state.my_hand.length - count >= 1);
+        if (!state.cards_must_call && me.bait_left > 0) {
+          const bt = document.createElement("div");
+          bt.className = "bait-toggle" + (cardsBaitToggle && canBait ? " armed" : "");
+          bt.innerHTML = `<span><strong>Bait Token (${me.bait_left})</strong> — if called: safe = caller pulls 2, blunder = you pull 2</span><span>${cardsBaitToggle && canBait ? "ARMED" : (count === state.my_hand.length && count > 0 ? "Not on last card" : "Off")}</span>`;
+          bt.addEventListener("click", () => {
+            if (!canBait) return;
+            cardsBaitToggle = !cardsBaitToggle;
+            lastActionKey = "";
+            renderActionPanel();
+          });
+          body.appendChild(bt);
+        }
+        const row = document.createElement("div");
+        row.className = "btn-row";
+        if (!state.cards_must_call) {
+          const dropBtn = document.createElement("button");
+          dropBtn.id = "btn-cards-drop";
+          dropBtn.type = "button";
+          dropBtn.className = "btn btn-primary";
+          dropBtn.disabled = count < 1;
+          dropBtn.textContent = count > 0 ? `Drop ${count} as "SAFE"` : `Select 1–${state.cards_max_drop} cards below`;
+          dropBtn.addEventListener("click", () => {
+            const ids = [...selectedCardIds];
+            const arm = Boolean(cardsBaitToggle && canBait);
+            selectedCardIds.clear();
+            cardsBaitToggle = false;
+            sendAction("/api/cards_play", { card_ids: ids, arm_bait: arm });
+          });
+          row.appendChild(dropBtn);
+        }
+        if (state.cards_last_drop && state.cards_last_drop.pid !== me.pid) {
+          const callBtn = document.createElement("button");
+          callBtn.id = "btn-cards-call";
+          callBtn.type = "button";
+          callBtn.className = "btn btn-danger";
+          callBtn.textContent = `LIAR! (${state.cards_last_drop.name})`;
+          callBtn.addEventListener("click", () => sendAction("/api/cards_call", {}));
+          row.appendChild(callBtn);
+        }
+        body.appendChild(row);
+      } else {
+        const act = state.players.find((p) => p.is_cards_active);
+        const note = document.createElement("p");
+        note.className = "move-recap";
+        note.innerHTML = me && !me.alive
+          ? `Click <strong>Haunt</strong> on the active player below to speed up their clock (card answers stay hidden from ghosts).`
+          : `Waiting for <strong>${esc(act ? act.name : "active player")}</strong>…`;
+        body.appendChild(note);
+      }
+      return;
+    }
+
+    if (state.phase === "cards_flip" && state.cards_flip_result) {
+      const fr = state.cards_flip_result;
+      const list = fr.cards.map((c) => `
+        <span class="flip-chip ${c.is_blunder ? "blunder" : "safe"}">
+          ${esc(c.san)} · ${c.is_blunder ? "BLUNDER " + esc(c.drop_label) : "SAFE"}
+        </span>
+      `).join("");
+      body.innerHTML = `
+        <p class="move-recap"><strong>${esc(fr.caller_name)}</strong> flipped <strong>${esc(fr.dropper_name)}</strong>'s cards${fr.baited ? " <strong>(BAIT WAS ARMED!)</strong>" : ""}:</p>
+        <div class="flip-list">${list}</div>
+      `;
+      return;
+    }
+
+    // --- Path B: Classic Confess & Accuse ---
     if (state.phase === "confess" && me && me.alive && !me.timed_out) {
       if (me.confess_choice) {
-        body.innerHTML = `<p class="move-recap">Choice locked. Waiting on the table…</p>`;
+        body.innerHTML = `<p class="move-recap">Choice locked. Waiting on everyone else (prevents timing leaks)…</p>`;
       } else if (me.is_blunder) {
         const row = document.createElement("div");
         row.className = "btn-row";
@@ -508,11 +771,9 @@
 
     if (state.phase === "accuse") {
       const bellP = state.players.find((p) => p.has_bell);
-      if (bellP && bellP.is_self) {
-        body.innerHTML = `<p class="move-recap">You hold the <strong>Desk Bell</strong>. Talk it out, then click <strong>LIAR!</strong> on a suspect below. Right = they pull twice. Wrong or time up = you pull once.</p>`;
-      } else {
-        body.innerHTML = `<p class="move-recap"><strong>${esc(bellP ? bellP.name : "Judge")}</strong> holds the bell. Check piece types and time left below, and plead your case on voice.</p>`;
-      }
+      body.innerHTML = bellP && bellP.is_self
+        ? `<p class="move-recap">You hold the <strong>Desk Bell</strong>. Click <strong>LIAR!</strong> on a suspect below. Right = they pull twice. Wrong or time up = you pull once.</p>`
+        : `<p class="move-recap"><strong>${esc(bellP ? bellP.name : "Judge")}</strong> holds the bell. Check piece types and plead your case on voice.</p>`;
       return;
     }
 
@@ -540,10 +801,11 @@
           const sub = document.createElement("p");
           sub.className = "move-recap";
           sub.style.marginTop = "8px";
-          sub.textContent = `${ap.reason} — ${ap.gun === "fresh" ? "fresh 1-in-6 cylinder" : "shared revolver"}.`;
+          const gLabel = ap.gun === "fresh" ? "fresh 1-in-6 cylinder" : (ap.gun === "personal" ? "your personal revolver" : "shared revolver");
+          sub.textContent = `${ap.reason} — ${gLabel}.`;
           body.appendChild(sub);
         } else {
-          body.innerHTML = `<p class="move-recap"><strong>${esc(ap.name)}</strong> is holding the gun${pullsTxt} (${esc(ap.reason)}).</p>`;
+          body.innerHTML = `<p class="move-recap"><strong>${esc(ap.name)}</strong> is pulling the trigger${pullsTxt} (${esc(ap.reason)}).</p>`;
         }
       }
       return;
@@ -551,8 +813,9 @@
 
     if (state.phase === "resolve") {
       let html = "";
-      if (state.board_reset_msg) {
-        html += `<p class="reset-note">${esc(state.board_reset_msg)}</p>`;
+      if (state.board_reset_msg) html += `<p class="reset-note">${esc(state.board_reset_msg)}</p>`;
+      if (state.mode === "cards" && state.cards_sneaked && state.cards_sneaked.length) {
+        html += `<p class="reset-note">Blunders that sneaked past earlier: ${esc(state.cards_sneaked.join(", "))}</p>`;
       }
       const parts = [];
       if (state.played_white_san) parts.push(`Table played <strong>${esc(state.played_white_san)}</strong>`);
@@ -565,7 +828,7 @@
         btn.id = "btn-next";
         btn.type = "button";
         btn.className = "btn btn-primary btn-full";
-        btn.textContent = "Next Turn Now";
+        btn.textContent = state.mode === "cards" ? "Deal Next Hand Now" : "Next Turn Now";
         btn.addEventListener("click", () => sendAction("/api/next", {}));
         body.appendChild(btn);
       }
@@ -574,9 +837,9 @@
 
     if (state.phase === "gameover") {
       const topGhost = [...state.players].sort((a, b) => b.haunt_kills - a.haunt_kills)[0];
-      let html = `<p class="move-recap">Finished in <strong>${state.turn_num}</strong> ${state.turn_num === 1 ? "turn" : "turns"}.`;
+      let html = `<p class="move-recap">Finished in <strong>${state.turn_num}</strong> ${state.turn_num === 1 ? "round" : "rounds"}.`;
       if (topGhost && topGhost.haunt_kills > 0) {
-        html += ` Most haunted kills: <strong>${esc(topGhost.name)} (${topGhost.haunt_kills})</strong>.`;
+        html += ` Most ghost assists: <strong>${esc(topGhost.name)} (${topGhost.haunt_kills})</strong>.`;
       }
       html += `</p>`;
       body.innerHTML = html;
@@ -597,17 +860,19 @@
   function renderSeats() {
     const me = myPlayer();
     const amGhost = Boolean(me && !me.alive);
-    $("seats-hint").textContent = amGhost && state.phase === "thinking"
+    const isCards = state.mode === "cards";
+    $("seats-hint").textContent = amGhost && (state.phase === "thinking" || state.phase === "cards_turn")
       ? "Click Haunt to speed up a clock"
       : "";
 
     const key = JSON.stringify({
-      p: state.phase,
-      t: state.turn_num,
+      p: state.phase, t: state.turn_num, m: state.mode,
       ps: state.players.map((x) => [
         x.pid, x.alive, x.locked, x.timed_out, x.piece_type, x.move_san,
-        x.is_blunder, x.confessed, x.haunted_by, x.haunt_kills, x.has_bell,
+        x.is_blunder, x.confessed, x.voted, x.can_vote, x.votes_received,
+        x.bait_left, x.bait_armed, x.haunted_by, x.haunt_kills, x.has_bell,
         x.can_accuse, x.slam_shield_ms > 0, x.haunt_target, x.killed_by_ghosts,
+        x.hand_count, x.hand_safe, x.is_cards_active, x.personal_rem,
       ]),
     });
     if (key === lastSeatsKey) return;
@@ -620,14 +885,23 @@
       li.className = "seat";
       if (p.is_self) li.classList.add("is-self");
       if (!p.alive) li.classList.add("is-dead");
-      if (p.has_bell) li.classList.add("has-bell");
+      if (p.has_bell || p.is_cards_active) li.classList.add("has-bell");
       if (p.is_blunder === true) li.classList.add("was-blunder");
       if (p.is_blunder === false && (state.phase === "resolve" || state.phase === "gameover" || p.is_self)) {
         li.classList.add("was-safe");
       }
 
       const metaBits = [];
-      if (state.phase === "thinking") {
+      if (isCards) {
+        if (p.alive) {
+          metaBits.push(p.hand_safe ? "Empty hand (safe)" : `${p.hand_count} ${p.hand_count === 1 ? "card" : "cards"}`);
+          metaBits.push(`Gun ${p.personal_live}/${p.personal_rem}`);
+        } else if (p.killed_by_ghosts && p.killed_by_ghosts.length) {
+          metaBits.push(`Haunted by ${p.killed_by_ghosts.join(", ")}`);
+        } else {
+          metaBits.push("Ghost");
+        }
+      } else if (state.phase === "thinking") {
         if (!p.alive) {
           const tName = p.haunt_target ? (state.players.find((x) => x.pid === p.haunt_target)?.name || "") : "";
           metaBits.push(tName ? `Hovering over ${tName}` : "Floating freely");
@@ -638,28 +912,40 @@
         if (p.move_san) {
           metaBits.push(`${p.move_san}${p.blunder_reason ? " · " + p.blunder_reason : ""}`);
         } else if (p.piece_type) {
-          const sec = (p.locked_clock_ms / 1000).toFixed(1);
-          metaBits.push(p.timed_out ? "Timed out" : `${p.piece_type} · ${sec}s left`);
+          if (p.timed_out) metaBits.push("Timed out");
+          else if (p.locked_clock_ms !== null && p.locked_clock_ms !== undefined) {
+            metaBits.push(`${p.piece_type} · ${(p.locked_clock_ms / 1000).toFixed(1)}s left`);
+          } else {
+            metaBits.push(p.piece_type);
+          }
         } else if (!p.alive && p.killed_by_ghosts && p.killed_by_ghosts.length) {
           metaBits.push(`Haunted by ${p.killed_by_ghosts.join(", ")}`);
         }
       }
       if (p.confessed) metaBits.push("Confessed");
+      if (p.votes_received && p.votes_received.length) metaBits.push(`Pointed at by: ${p.votes_received.join(", ")}`);
       if (p.haunt_kills > 0) metaBits.push(`Ghost assists: ${p.haunt_kills}`);
 
       const badges = [];
       if (p.is_self) badges.push(`<span class="label-small">you</span>`);
       if (p.has_bell) badges.push(`<span class="pill bell">Bell</span>`);
+      if (p.is_cards_active && state.phase === "cards_turn") badges.push(`<span class="pill bell">Turn</span>`);
+      if (p.alive && (state.mode === "path_a" || state.mode === "cards") && p.bait_left > 0) {
+        badges.push(`<span class="pill">Bait</span>`);
+      }
+      if (p.bait_armed) badges.push(`<span class="pill bell">Bait Armed</span>`);
       if (!p.alive) badges.push(`<span class="pill dead">Ghost</span>`);
       else if (state.phase === "thinking" && p.locked) badges.push(`<span class="pill locked">${p.timed_out ? "Out of time" : "Ready"}</span>`);
+      else if (state.phase === "vote" && p.voted) badges.push(`<span class="pill locked">Voted</span>`);
       if (p.is_blunder === true && (state.phase === "resolve" || state.phase === "gameover" || p.is_self)) {
-        badges.push(`<span class="pill blunder">Blunder</span>`);
+        badges.push(`<span class="pill blunder">Liar</span>`);
       } else if (p.is_blunder === false && (state.phase === "resolve" || state.phase === "gameover")) {
         badges.push(`<span class="pill safe">Safe</span>`);
       }
 
-      const ghostsHtml = p.alive && p.haunted_by.length && state.phase === "thinking"
-        ? `<div class="seat-ghosts">Ghost weight (${(1 + 0.25 * p.haunted_by.length).toFixed(2)}×): ${esc(p.haunted_by.join(", "))}</div>`
+      const showGhostWeight = p.alive && p.haunted_by.length && (state.phase === "thinking" || (state.phase === "cards_turn" && p.is_cards_active));
+      const ghostsHtml = showGhostWeight
+        ? `<div class="seat-ghosts">Ghost weight (${p.clock_rate.toFixed(2)}×): ${esc(p.haunted_by.join(", "))}</div>`
         : "";
 
       li.innerHTML = `
@@ -682,7 +968,14 @@
         btn.textContent = "LIAR!";
         btn.addEventListener("click", () => sendAction("/api/accuse", { target_pid: p.pid }));
         right.appendChild(btn);
-      } else if (amGhost && state.phase === "thinking" && p.alive && !p.locked) {
+      } else if (p.can_vote) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-danger btn-sm";
+        btn.textContent = "POINT";
+        btn.addEventListener("click", () => sendAction("/api/vote", { target_pid: p.pid }));
+        right.appendChild(btn);
+      } else if (amGhost && ((state.phase === "thinking" && p.alive && !p.locked) || (state.phase === "cards_turn" && p.is_cards_active))) {
         const haunting = me.haunt_target === p.pid;
         const btn = document.createElement("button");
         btn.type = "button";
@@ -699,20 +992,28 @@
 
   function renderGame() {
     $("top-room").textContent = state.code;
-    $("top-turn").textContent = `Turn ${state.turn_num}`;
-    $("top-mode").textContent = state.mode === "liars" ? "Liar's Table" : "Instant Shootout";
+    $("top-turn").textContent = `${state.mode === "cards" ? "Hand" : "Turn"} ${state.turn_num}`;
+    $("top-mode").textContent = MODE_LABELS[state.mode] || state.mode;
     $("top-engine").textContent = state.engine === "stockfish" ? "Stockfish" : "Basic local engine";
     $("btn-to-lobby").classList.toggle("hidden", !state.is_host);
 
     const me = myPlayer();
     const caption = $("board-caption");
     if (!me) caption.textContent = "";
-    else if (!me.alive) caption.textContent = "You are a ghost — hover over a living player's clock to speed it up.";
+    else if (!me.alive) caption.textContent = "You are a ghost — click Haunt on a living player to speed up their clock.";
+    else if (state.mode === "cards") {
+      if (state.phase === "cards_peek") caption.textContent = "Board stays frozen until someone pulls the trigger. Study your colored arrows.";
+      else if (state.phase === "cards_turn" && me.is_cards_active) caption.textContent = state.cards_must_call ? "Last hand left — you must call LIAR!" : "Click 1–" + state.cards_max_drop + " move cards above to drop face down, or call LIAR!";
+      else if (state.phase === "cards_flip") caption.textContent = "Green arrows are safe moves. Red arrows are blunders.";
+      else caption.textContent = "Shared board (White vs. Computer). Hover a card to highlight its arrow.";
+    }
     else if (state.phase === "thinking" && !me.locked) caption.textContent = "You play White. Click a piece, then a highlighted square to lock in.";
     else if (state.phase === "thinking" && me.locked) caption.textContent = me.timed_out ? "You ran out of time." : `Locked in ${me.move_san || "your move"}. Waiting on the table…`;
     else caption.textContent = "Shared board (White vs. Computer).";
 
     renderBoard();
+    renderHandTray();
+    renderArrows();
     renderRevolver();
     renderActionPanel();
     renderSeats();
@@ -725,32 +1026,48 @@
     const me = myPlayer();
     const strip = $("clock-strip");
 
-    if (me && me.alive && state.phase === "thinking") {
-      const rem = me.locked ? me.locked_clock_ms : Math.max(0, me.clock_ms - elapsed * me.clock_rate);
+    const onSimClock = me && me.alive && state.phase === "thinking";
+    const onCardsClock = state.mode === "cards" && state.phase === "cards_turn";
+    const activeCardsP = onCardsClock ? state.players.find((p) => p.is_cards_active) : null;
+
+    if (onSimClock) {
+      const rem = me.locked ? (me.locked_clock_ms ?? me.clock_ms) : Math.max(0, me.clock_ms - elapsed * me.clock_rate);
       $("clock-digits").textContent = (rem / 1000).toFixed(1);
-      $("clock-label").textContent = me.locked ? "Locked with" : "Your clock";
+      $("clock-label").textContent = me.locked ? "Locked" : "Your clock";
       const haunted = !me.locked && me.haunted_by.length > 0;
       strip.classList.toggle("haunted", haunted);
       strip.classList.toggle("locked", me.locked);
       strip.classList.toggle("urgent", !me.locked && rem <= 6000);
       strip.classList.remove("dead");
-
       $("clock-rate").classList.toggle("hidden", !haunted);
       if (haunted) $("clock-rate").textContent = `${me.clock_rate.toFixed(2)}×`;
       $("ghost-warning").classList.toggle("hidden", !haunted);
       if (haunted) $("ghost-warning").textContent = `${me.haunted_by.join(", ")} on your clock`;
       $("btn-slam").classList.toggle("hidden", !(haunted && !me.slam_used));
       $("lock-status").textContent = me.locked ? (me.timed_out ? "Timed out" : `Locked ${me.move_san || ""}`) : "";
-
       if (!me.locked && rem <= 6000 && rem > 0) {
         const step = Math.ceil(rem / (haunted ? 500 : 1000));
-        if (step !== lastTickWhole) {
-          lastTickWhole = step;
-          SFX.tick(haunted);
-        }
-      } else {
-        lastTickWhole = -1;
-      }
+        if (step !== lastTickWhole) { lastTickWhole = step; SFX.tick(haunted); }
+      } else lastTickWhole = -1;
+    } else if (onCardsClock && activeCardsP) {
+      const rem = Math.max(0, activeCardsP.clock_ms - elapsed * activeCardsP.clock_rate);
+      const isMine = activeCardsP.is_self;
+      $("clock-label").textContent = isMine ? "Your turn clock" : `${activeCardsP.name}'s clock`;
+      $("clock-digits").textContent = (rem / 1000).toFixed(1);
+      const haunted = activeCardsP.haunted_by.length > 0;
+      strip.classList.toggle("haunted", haunted);
+      strip.classList.remove("locked", "dead");
+      strip.classList.toggle("urgent", isMine && rem <= 4000);
+      $("clock-rate").classList.toggle("hidden", !haunted);
+      if (haunted) $("clock-rate").textContent = `${activeCardsP.clock_rate.toFixed(2)}×`;
+      $("ghost-warning").classList.toggle("hidden", !haunted);
+      if (haunted) $("ghost-warning").textContent = `${activeCardsP.haunted_by.join(", ")} haunting`;
+      $("btn-slam").classList.toggle("hidden", !(isMine && haunted && !me.slam_used));
+      $("lock-status").textContent = isMine ? (state.cards_must_call ? "Must call LIAR!" : "Your turn") : "";
+      if (isMine && rem <= 4000 && rem > 0) {
+        const step = Math.ceil(rem / (haunted ? 500 : 1000));
+        if (step !== lastTickWhole) { lastTickWhole = step; SFX.tick(haunted); }
+      } else lastTickWhole = -1;
     } else if (me && !me.alive) {
       $("clock-label").textContent = "Status";
       $("clock-digits").textContent = "GHOST";
@@ -761,7 +1078,7 @@
       $("btn-slam").classList.add("hidden");
       $("lock-status").textContent = `Assists: ${me.haunt_kills}`;
     } else {
-      $("clock-label").textContent = "Your clock";
+      $("clock-label").textContent = "Clock";
       $("clock-digits").textContent = "—";
       strip.classList.remove("haunted", "locked", "urgent", "dead");
       $("clock-rate").classList.add("hidden");
@@ -771,7 +1088,7 @@
     }
 
     const pt = $("phase-timer");
-    if (["confess", "accuse", "pull", "resolve"].includes(state.phase) && !state.pull_paused) {
+    if (["confess", "accuse", "vote", "cards_peek", "cards_flip", "pull", "resolve"].includes(state.phase) && !state.pull_paused) {
       const rem = Math.max(0, state.phase_left_ms - elapsed);
       pt.textContent = `${Math.ceil(rem / 1000)}s`;
       pt.classList.remove("hidden");
@@ -791,6 +1108,11 @@
       pendingPromo = null;
       $("promo-overlay").classList.add("hidden");
       $("game-error").textContent = "";
+      if (state.turn_num !== prevTurn || state.phase === "cards_flip") {
+        selectedCardIds.clear();
+        hoveredCardId = null;
+        cardsBaitToggle = false;
+      }
     }
     if (isInitial && state.events && state.events.length) {
       lastEventSeq = state.events[state.events.length - 1].seq;
@@ -803,7 +1125,7 @@
       return;
     }
 
-    $("screen-home").classList.toggle("hidden", true);
+    $("screen-home").classList.add("hidden");
     $("screen-lobby").classList.toggle("hidden", state.phase !== "lobby");
     $("screen-game").classList.toggle("hidden", state.phase === "lobby");
 
@@ -829,13 +1151,9 @@
       const next = await api(`/api/state?room=${encodeURIComponent(roomCode)}&pid=${encodeURIComponent(playerId)}`);
       applyState(next);
     } catch (e) {
-      if (/not found/i.test(e.message)) {
-        leaveLocal("That room closed.");
-        return;
-      }
+      if (/not found/i.test(e.message)) { leaveLocal("That room closed."); return; }
     }
-    const delay = state && state.phase === "lobby" ? 900 : 280;
-    pollTimer = setTimeout(pollOnce, delay);
+    pollTimer = setTimeout(pollOnce, state && state.phase === "lobby" ? 900 : 280);
   }
 
   function startPolling() {
@@ -850,6 +1168,11 @@
     lastEventSeq = 0;
     lastActionKey = "";
     lastSeatsKey = "";
+    lastHandKey = "";
+    lastArrowKey = "";
+    selectedCardIds.clear();
+    hoveredCardId = null;
+    cardsBaitToggle = false;
     $("screen-home").classList.remove("hidden");
     $("screen-lobby").classList.add("hidden");
     $("screen-game").classList.add("hidden");
@@ -857,15 +1180,8 @@
   }
 
   async function leaveRoom() {
-    if (roomCode && playerId) {
-      api("/api/leave", { room: roomCode, pid: playerId }).catch(() => {});
-    }
+    if (roomCode && playerId) api("/api/leave", { room: roomCode, pid: playerId }).catch(() => {});
     leaveLocal("");
-  }
-
-  function tickLoop(now) {
-    updateClocks(now);
-    requestAnimationFrame(tickLoop);
   }
 
   // --- Wire UI ---
@@ -875,8 +1191,7 @@
     const cleanUrl = urlCode.trim().toUpperCase();
     $("input-code").value = cleanUrl;
     if (roomCode && roomCode !== cleanUrl) {
-      roomCode = "";
-      playerId = "";
+      roomCode = ""; playerId = "";
       sessionStorage.removeItem("br_room");
       sessionStorage.removeItem("br_pid");
     }
@@ -894,9 +1209,7 @@
       lastEventSeq = 0;
       applyState(res.state);
       startPolling();
-    } catch (e) {
-      $("home-error").textContent = e.message;
-    }
+    } catch (e) { $("home-error").textContent = e.message; }
   });
 
   $("btn-join").addEventListener("click", async () => {
@@ -911,9 +1224,7 @@
       lastEventSeq = 0;
       applyState(res.state);
       startPolling();
-    } catch (e) {
-      $("home-error").textContent = e.message;
-    }
+    } catch (e) { $("home-error").textContent = e.message; }
   });
 
   $("input-code").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btn-join").click(); });
@@ -924,9 +1235,7 @@
       await navigator.clipboard.writeText(url);
       $("btn-copy-link").textContent = "Copied!";
       setTimeout(() => { $("btn-copy-link").textContent = "Copy Invite Link"; }, 1400);
-    } catch {
-      prompt("Copy this invite link:", url);
-    }
+    } catch { prompt("Copy this invite link:", url); }
   });
 
   $("sel-mode").addEventListener("change", (e) => sendAction("/api/settings", { mode: e.target.value }));
@@ -950,9 +1259,6 @@
     }
   });
 
-  // Auto-rejoin if page refreshed (sessionStorage keeps tabs independent for local testing)
-  if (roomCode && playerId) {
-    startPolling();
-  }
-  requestAnimationFrame(tickLoop);
+  if (roomCode && playerId) startPolling();
+  requestAnimationFrame(function loop(now) { updateClocks(now); requestAnimationFrame(loop); });
 })();
