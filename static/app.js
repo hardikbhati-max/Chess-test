@@ -335,6 +335,9 @@
         SFX.slam();
         shakeStage();
         showToast(ev.text, "slam");
+      } else if (ev.kind === "tighten") {
+        SFX.snap();
+        showToast(ev.text, "slam");
       } else if (ev.kind === "bell") {
         SFX.bell();
       } else if (ev.kind === "click") {
@@ -375,7 +378,7 @@
 
     $("mode-desc").textContent = state.mode === "liars"
       ? "Blunders stay secret (only total count, piece type & time left show). Confess on a fresh 1-in-6 gun, or lie and argue."
-      : "No lying — anyone who blunders (3+ pawns) pulls the shared revolver right away.";
+      : "No lying — anyone who blunders pulls the shared revolver right away. Quiet turns tighten the blunder line (3 → 2 → 1 → 0.5 pawns).";
 
     let note = "";
     if (state.players.length < 2) {
@@ -455,6 +458,8 @@
       br: state.board_reset_msg,
       ih: state.is_host,
       sb: state.secret_blunder_count,
+      bc: state.blunder_cp,
+      cs: state.clean_streak,
     });
     if (actionKey === lastActionKey) return;
     lastActionKey = actionKey;
@@ -466,7 +471,9 @@
       if (me && !me.alive) {
         body.innerHTML = `<p class="move-recap">You are a ghost. Click <strong>Haunt</strong> on a living player below to make their clock tick faster.</p>`;
       } else {
-        body.innerHTML = `<p class="move-recap">Any move dropping <strong>3+ pawns</strong> (or walking into mate) is a blunder. Half locked in snaps everyone else to <strong>6s</strong>.</p>`;
+        const pawns = ((state.blunder_cp || 300) / 100).toFixed(1).replace(/\.0$/, "");
+        const tightNote = state.clean_streak > 0 ? " <strong>(Tightened after clean turns!)</strong>" : "";
+        body.innerHTML = `<p class="move-recap">Blunder line: <strong>${pawns}+ pawns</strong> (or walking into mate).${tightNote} Half locked in snaps everyone else to <strong>6s</strong>.</p>`;
       }
       return;
     }
