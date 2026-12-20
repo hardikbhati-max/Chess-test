@@ -82,7 +82,7 @@
           <div class="setting-group">
             <label for="sel-mode">Mode</label>
             <select id="sel-mode">
-              <option value="path_a" selected>Path A: Group Vote Bluff (3+)</option>
+              <option value="path_a" selected>Path A: Group Vote Bluff (2+)</option>
               <option value="liars">Path B: Classic Liar's Table (3+)</option>
               <option value="cards">Path C: Move-Card Bluff (2+)</option>
               <option value="shootout">Instant Shootout (2+, no lying)</option>
@@ -94,7 +94,8 @@
             <div class="setting-group">
               <label for="sel-timer">Turn timer</label>
               <select id="sel-timer">
-                <option value="10" selected>10 sec</option>
+                <option value="0" selected>No timer</option>
+                <option value="10">10 sec</option>
                 <option value="15">15 sec</option>
                 <option value="20">20 sec</option>
                 <option value="30">30 sec</option>
@@ -110,7 +111,7 @@
               </select>
             </div>
           </div>
-          <p class="setting-hint">Half locked in drops remaining clocks to 6s. Dead ghosts speed up clocks (+0.25× each).</p>
+          <p id="timer-hint" class="setting-hint">No timer — each turn waits until everyone locks in. Double-or-Fold triggers at 2 players left.</p>
         </div>
       </div>
 
