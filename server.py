@@ -52,6 +52,8 @@ SLAM_SHIELD_SEC = 3.0
 CONFESS_SEC = 9.0
 ACCUSE_SEC = 45.0
 VOTE_SEC = 15.0
+DOF_SEC = 10.0
+TIE_GAP_CP = 30
 CARDS_PEEK_SEC = 5.0
 CARDS_TURN_MS = 10000.0
 CARDS_SAFE_MAX_CP = 80
@@ -101,6 +103,7 @@ class Player:
     # Simultaneous turn state
     clock_ms: float = 10000.0
     locked: bool = False
+    locked_at: float = 0.0
     timed_out: bool = False
     locked_clock_ms: float = 0.0
     move_uci: Optional[str] = None
@@ -110,6 +113,7 @@ class Player:
     blunder_reason: str = ""
     eval_display: str = ""
     move_sort_key: int = 0
+    move_score: Optional[EvalScore] = None
     haunted_at_lock: List[str] = field(default_factory=list)
     slam_used: bool = False
     slam_shield_until: float = 0.0
@@ -130,7 +134,7 @@ class Room:
         self.host_pid: str = host.pid
         # Settings
         self.mode: str = "path_a"  # "path_a" | "liars" | "cards" | "shootout"
-        self.turn_seconds: int = 10
+        self.turn_seconds: int = 0  # 0 = untimed (no clock / no auto-timeouts)
         self.start_type: str = "middlegame"
         # Match state
         self.phase: str = "lobby"
@@ -165,6 +169,13 @@ class Room:
         self.played_black_san: Optional[str] = None
         self.reveal_moves: bool = False
         self.resolve_ready: bool = False
+        # Double-or-Fold (Path A with 2 alive)
+        self.dof_faster_pid: Optional[str] = None
+        self.dof_slower_pid: Optional[str] = None
+        self.dof_better_pid: Optional[str] = None
+        self.dof_worse_pid: Optional[str] = None
+        self.dof_gap_text: str = ""
+        self.dof_doubled: bool = False
         # Path C (Move-Card Bluff) hand tracking
         self.cards_dir: int = 1
         self.cards_start_idx: int = -1
@@ -209,6 +220,9 @@ class Room:
 
     def current_blunder_cp(self) -> int:
         return BLUNDER_STEPS_CP[min(self.clean_streak, len(BLUNDER_STEPS_CP) - 1)]
+
+    def is_untimed(self) -> bool:
+        return self.turn_seconds == 0
 
     def _reload_shared_gun(self) -> None:
         self.gun_live_total = min(3, 1 + self.deaths)
@@ -316,10 +330,17 @@ class Room:
         self.pull_queue = []
         self.last_shot = None
         self.pull_pause_until = 0.0
+        self.dof_faster_pid = None
+        self.dof_slower_pid = None
+        self.dof_better_pid = None
+        self.dof_worse_pid = None
+        self.dof_gap_text = ""
+        self.dof_doubled = False
         alive_pids = {p.pid for p in self.alive_players()}
         for p in self.players:
             p.clock_ms = float(self.turn_seconds * 1000)
             p.locked = not p.alive
+            p.locked_at = 0.0
             p.timed_out = False
             p.locked_clock_ms = 0.0
             p.move_uci = None
@@ -329,6 +350,7 @@ class Room:
             p.blunder_reason = ""
             p.eval_display = ""
             p.move_sort_key = 0
+            p.move_score = None
             p.haunted_at_lock = []
             p.slam_used = False
             p.slam_shield_until = 0.0
@@ -341,6 +363,8 @@ class Room:
             self._emit("turn", f"Turn {self.turn_num}")
 
     def _check_snap(self) -> None:
+        if self.is_untimed():
+            return
         alive = self.alive_players()
         if len(alive) < 2 or self.snap_triggered:
             return
@@ -416,6 +440,7 @@ class Room:
                     p.piece_type = board.piece_type_name(m)
                     sc = all_scores.get(p.move_uci, best_score)
                     p.move_sort_key = sc.sort_key()
+                    p.move_score = sc
                     bl, reason = is_blunder(best_score, sc, threshold_cp)
                     p.is_blunder = bl
                     p.blunder_reason = reason
@@ -425,14 +450,26 @@ class Room:
                         self.secret_blunder_pids.append(p.pid)
 
             alive_count = len(self.alive_players())
-            if self.mode == "shootout" or alive_count < 3:
+            if self.mode == "shootout":
+                self.effective_mode = "shootout"
+            elif self.mode == "path_a" and alive_count == 2:
+                self.effective_mode = "dof"
+            elif alive_count < 3:
                 self.effective_mode = "shootout"
             else:
                 self.effective_mode = self.mode  # "path_a" or "liars"
 
+            if self.effective_mode == "dof":
+                self._enter_dof_after_eval(now, submitted)
+                return
+
             # Path A: on a quiet turn (no blunders, no timeouts), weakest move becomes the secret liar
             if self.effective_mode == "path_a" and not self.secret_blunder_pids and not self.timed_out_pids and submitted:
+                best_key = max(p.move_sort_key for p in submitted)
                 worst_key = min(p.move_sort_key for p in submitted)
+                if best_key - worst_key < TIE_GAP_CP:
+                    self._enter_resolve(now, "Tie (all moves within 0.3 pawns) — nobody pulls.")
+                    return
                 worst_cands = [p for p in submitted if p.move_sort_key == worst_key]
                 chosen = random.choice(worst_cands)
                 chosen.is_blunder = True
@@ -485,10 +522,120 @@ class Room:
                     self._enter_pull(now)
                     return
                 self.phase = "confess"
-                self.phase_deadline = now + CONFESS_SEC
+                self.phase_deadline = 0.0 if self.is_untimed() else (now + CONFESS_SEC)
                 n = len(self.secret_blunder_pids)
                 self.headline = f"{n} hidden {'blunder' if n == 1 else 'blunders'} — confess or lie."
                 self._emit("bell", self.headline)
+
+    def _enter_dof_after_eval(self, now: float, submitted: List[Player]) -> None:
+        self.clean_streak = 0
+        if self.timed_out_pids or len(submitted) < 2:
+            self.reveal_moves = True
+            offenders = list(self.timed_out_pids) or [p.pid for p in self.alive_players() if not p.move_uci]
+            random.shuffle(offenders)
+            self.pull_queue = [{"pid": pid, "pulls": 1, "gun": "shared", "reason": "Timed out"} for pid in offenders]
+            self.after_pulls = "resolve"
+            self.headline = "Timed out — pull the trigger."
+            self._enter_pull(now)
+            return
+
+        pa, pb = submitted[0], submitted[1]
+        gap_cp = abs(pa.move_sort_key - pb.move_sort_key)
+        if gap_cp < TIE_GAP_CP:
+            pa.is_blunder = False
+            pb.is_blunder = False
+            self._enter_resolve(now, "Tie (within 0.3 pawns) — nobody pulls.")
+            return
+
+        if pa.move_sort_key > pb.move_sort_key:
+            better, worse = pa, pb
+        else:
+            better, worse = pb, pa
+        better.is_blunder = False
+        worse.is_blunder = True
+
+        has_mate = (pa.move_score is not None and pa.move_score.mate is not None) or (
+            pb.move_score is not None and pb.move_score.mate is not None
+        )
+        if has_mate and gap_cp > 50000:
+            self.dof_gap_text = "One of you missed or allowed mate."
+        else:
+            self.dof_gap_text = f"One of you is {gap_cp / 100.0:.1f} pawns worse."
+
+        if self.gun_chambers and sum(1 for c in self.gun_chambers if c) == len(self.gun_chambers):
+            self.reveal_moves = True
+            self.verdict_text = f"Next chamber is guaranteed live! {worse.name} was worse ({worse.move_san}) — pulls once."
+            self.headline = self.verdict_text
+            self.pull_queue = [{"pid": worse.pid, "pulls": 1, "gun": "shared", "reason": "Worse move (live chamber)"}]
+            self.after_pulls = "resolve"
+            self._emit("verdict", self.verdict_text)
+            self._enter_pull(now)
+            return
+
+        ta = pa.locked_at if pa.locked_at > 0 else float("inf")
+        tb = pb.locked_at if pb.locked_at > 0 else float("inf")
+        if ta < tb:
+            faster, slower = pa, pb
+        elif tb < ta:
+            faster, slower = pb, pa
+        else:
+            pair = [pa, pb]
+            random.shuffle(pair)
+            faster, slower = pair[0], pair[1]
+
+        self.dof_faster_pid = faster.pid
+        self.dof_slower_pid = slower.pid
+        self.dof_better_pid = better.pid
+        self.dof_worse_pid = worse.pid
+        self.dof_doubled = False
+        self.phase = "dof_first"
+        self.phase_deadline = 0.0 if self.is_untimed() else (now + DOF_SEC)
+        self.headline = self.dof_gap_text
+        self._emit("bell", self.dof_gap_text)
+
+    def _resolve_dof_first(self, now: float, choice: str) -> None:
+        faster = self.get_player(self.dof_faster_pid or "")
+        worse = self.get_player(self.dof_worse_pid or "")
+        if not faster or not worse:
+            self._enter_resolve(now, "Round ended.")
+            return
+        if choice == "double":
+            self.dof_doubled = True
+            self.phase = "dof_second"
+            self.phase_deadline = 0.0 if self.is_untimed() else (now + DOF_SEC)
+            self.headline = f"{faster.name} DOUBLED to 2 pulls!"
+            self._emit("snap", self.headline)
+            return
+        self.reveal_moves = True
+        self.verdict_text = f"{faster.name} chose SHOW (1 pull). {worse.name} was worse ({worse.move_san}) — pulls once."
+        self.headline = self.verdict_text
+        self.pull_queue = [{"pid": worse.pid, "pulls": 1, "gun": "shared", "reason": "Worse move (Show)"}]
+        self.after_pulls = "resolve"
+        self._emit("verdict", self.verdict_text)
+        self._enter_pull(now)
+
+    def _resolve_dof_second(self, now: float, choice: str) -> None:
+        faster = self.get_player(self.dof_faster_pid or "")
+        slower = self.get_player(self.dof_slower_pid or "")
+        worse = self.get_player(self.dof_worse_pid or "")
+        if not faster or not slower or not worse:
+            self._enter_resolve(now, "Round ended.")
+            return
+        self.reveal_moves = True
+        if choice == "call":
+            self.verdict_text = f"{slower.name} CALLED (2 pulls)! {worse.name} was worse ({worse.move_san}) — pulls twice."
+            self.pull_queue = [{"pid": worse.pid, "pulls": 2, "gun": "shared", "reason": "Worse move (Doubled)"}]
+        else:
+            if faster.pid == worse.pid:
+                bluff_note = f" {faster.name} was BLUFFING ({faster.move_san} was worse)!"
+            else:
+                bluff_note = f" {faster.name} really had the better move ({faster.move_san})."
+            self.verdict_text = f"{slower.name} FOLDED — takes 1 pull.{bluff_note}"
+            self.pull_queue = [{"pid": slower.pid, "pulls": 1, "gun": "shared", "reason": "Folded"}]
+        self.headline = self.verdict_text
+        self.after_pulls = "resolve"
+        self._emit("verdict", self.verdict_text)
+        self._enter_pull(now)
 
     def _enter_path_a_after_eval(self, now: float) -> None:
         self.hidden_blunder_pids = list(self.secret_blunder_pids)
@@ -530,7 +677,7 @@ class Room:
                 self._enter_resolve(now, "No hidden blunder left.")
             return
         self.phase = "vote"
-        self.phase_deadline = now + VOTE_SEC
+        self.phase_deadline = 0.0 if self.is_untimed() else (now + VOTE_SEC)
         self.vote_tally = {}
         for p in self.players:
             p.vote_target = None
@@ -563,8 +710,8 @@ class Room:
             assert accused is not None
             tie_note = " (tie-break)" if len(top_pids) > 1 else ""
             if accused_pid in self.hidden_blunder_pids:
-                self.verdict_text = f"CAUGHT{tie_note}! {accused.name} lied — pulls twice."
-                self.pull_queue = [{"pid": accused_pid, "pulls": 2, "gun": "shared", "reason": "Caught lying"}]
+                self.verdict_text = f"CAUGHT{tie_note}! {accused.name} lied — pulls once."
+                self.pull_queue = [{"pid": accused_pid, "pulls": 1, "gun": "shared", "reason": "Caught lying"}]
             elif accused.bait_armed:
                 self.verdict_text = f"BAIT TRAP{tie_note}! {accused.name} was clean — everyone else pulls once!"
                 others = [p.pid for p in self.alive_players() if p.pid != accused_pid]
@@ -658,7 +805,7 @@ class Room:
                 self._enter_resolve(now, "No eligible suspect left.")
             return
         self.phase = "accuse"
-        self.phase_deadline = now + ACCUSE_SEC
+        self.phase_deadline = 0.0 if self.is_untimed() else (now + ACCUSE_SEC)
         cnt = len(self.hidden_blunder_pids)
         self.headline = f"{cnt} {'liar' if cnt == 1 else 'liars'} hiding — {chosen.name} holds the bell."
         self._emit("bell", f"{chosen.name} holds the bell!")
@@ -1005,7 +1152,7 @@ class Room:
             return
         self.phase = "pull"
         self.pull_pause_until = 0.0
-        self.phase_deadline = now + PULL_TIMEOUT_SEC
+        self.phase_deadline = 0.0 if self.is_untimed() else (now + PULL_TIMEOUT_SEC)
 
     def _drop_dead_from_queue(self) -> None:
         self.pull_queue = [
@@ -1071,7 +1218,7 @@ class Room:
         }
         self._drop_dead_from_queue()
         self.pull_pause_until = now + PULL_PAUSE_SEC
-        self.phase_deadline = now + PULL_PAUSE_SEC + PULL_TIMEOUT_SEC
+        self.phase_deadline = 0.0 if self.is_untimed() else (now + PULL_PAUSE_SEC + PULL_TIMEOUT_SEC)
 
     def _enter_resolve(self, now: float, headline: str) -> None:
         self.reveal_moves = True
@@ -1167,37 +1314,46 @@ class Room:
             self.last_tick = now
 
             if self.phase == "thinking":
-                changed = False
-                for p in self.alive_players():
-                    if not p.locked:
-                        ghosts = self._ghosts_on(p.pid)
-                        rate = 1.0 + GHOST_RATE_STEP * len(ghosts)
-                        p.clock_ms = max(0.0, p.clock_ms - dt_ms * rate)
-                        if p.clock_ms <= 0.0:
-                            p.locked = True
-                            p.timed_out = True
-                            p.locked_clock_ms = 0.0
-                            p.haunted_at_lock = [g.pid for g in ghosts]
-                            changed = True
-                if changed:
-                    self._check_snap()
-                    self._maybe_finish_thinking()
+                if not self.is_untimed():
+                    changed = False
+                    for p in self.alive_players():
+                        if not p.locked:
+                            ghosts = self._ghosts_on(p.pid)
+                            rate = 1.0 + GHOST_RATE_STEP * len(ghosts)
+                            p.clock_ms = max(0.0, p.clock_ms - dt_ms * rate)
+                            if p.clock_ms <= 0.0:
+                                p.locked = True
+                                p.timed_out = True
+                                p.locked_clock_ms = 0.0
+                                p.haunted_at_lock = [g.pid for g in ghosts]
+                                changed = True
+                    if changed:
+                        self._check_snap()
+                        self._maybe_finish_thinking()
 
             elif self.phase == "confess":
                 # Fix timing leak: wait for ALL alive non-timed-out players to click (including decoy) or timeout
                 eligible = [p for p in self.alive_players() if p.pid not in self.timed_out_pids]
                 all_done = all(p.confess_choice in ("confess", "lie", "decoy") for p in eligible)
-                if all_done or now >= self.phase_deadline:
+                if all_done or (not self.is_untimed() and now >= self.phase_deadline):
                     self._finish_confess(now)
 
             elif self.phase == "accuse":
-                if now >= self.phase_deadline:
+                if not self.is_untimed() and now >= self.phase_deadline:
                     self._resolve_accusation(now, None)
 
             elif self.phase == "vote":
                 voters = [p for p in self.alive_players() if p.pid not in self.timed_out_pids]
-                if all(p.vote_target is not None for p in voters) or now >= self.phase_deadline:
+                if all(p.vote_target is not None for p in voters) or (not self.is_untimed() and now >= self.phase_deadline):
                     self._resolve_vote(now)
+
+            elif self.phase == "dof_first":
+                if not self.is_untimed() and now >= self.phase_deadline:
+                    self._resolve_dof_first(now, "show")
+
+            elif self.phase == "dof_second":
+                if not self.is_untimed() and now >= self.phase_deadline:
+                    self._resolve_dof_second(now, "fold")
 
             elif self.phase == "cards_peek":
                 if now >= self.phase_deadline:
@@ -1209,7 +1365,7 @@ class Room:
 
             elif self.phase == "cards_turn":
                 ap = self.get_player(self.cards_active_pid or "")
-                if ap and ap.alive:
+                if ap and ap.alive and not self.is_untimed():
                     ghosts = self._ghosts_on(ap.pid)
                     rate = min(GHOST_RATE_CAP_CARDS, 1.0 + GHOST_RATE_STEP * len(ghosts))
                     ap.clock_ms = max(0.0, ap.clock_ms - dt_ms * rate)
@@ -1246,9 +1402,9 @@ class Room:
                             else:
                                 self._enter_resolve(now, self.verdict_text or "Turn finished.")
                         else:
-                            self.phase_deadline = now + PULL_TIMEOUT_SEC
+                            self.phase_deadline = 0.0 if self.is_untimed() else (now + PULL_TIMEOUT_SEC)
                 else:
-                    if now >= self.phase_deadline:
+                    if not self.is_untimed() and now >= self.phase_deadline:
                         self.execute_pull(now)
 
             elif self.phase == "resolve":
@@ -1392,6 +1548,14 @@ class Room:
                 "me_pid": pid if me else None,
                 "is_host": bool(me and me.pid == self.host_pid),
                 "me_my_move": me.move_uci if (me and me.locked and not me.timed_out and self.mode != "cards") else None,
+                "dof": {
+                    "faster_pid": self.dof_faster_pid,
+                    "faster_name": (fp.name if (fp := self.get_player(self.dof_faster_pid or "")) else "?"),
+                    "slower_pid": self.dof_slower_pid,
+                    "slower_name": (sp.name if (sp := self.get_player(self.dof_slower_pid or "")) else "?"),
+                    "gap_text": self.dof_gap_text,
+                    "doubled": self.dof_doubled,
+                } if self.phase in ("dof_first", "dof_second") else None,
                 # Path C fields
                 "my_hand": my_hand,
                 "cards_last_drop": last_drop_pub,
@@ -1566,12 +1730,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Only host can change settings in lobby."}, HTTPStatus.FORBIDDEN)
                     return
                 if body.get("mode") in ("path_a", "liars", "cards", "shootout"):
-                    new_mode = body["mode"]
-                    if new_mode != room.mode:
-                        room.mode = new_mode
-                        if "turn_seconds" not in body:
-                            room.turn_seconds = 10 if new_mode == "path_a" else (30 if new_mode == "cards" else 20)
-                if body.get("turn_seconds") in (10, 15, 20, 30, 45, 60):
+                    room.mode = body["mode"]
+                if body.get("turn_seconds") in (0, 10, 15, 20, 30, 45, 60):
                     room.turn_seconds = int(body["turn_seconds"])
                 if body.get("start_type") in ("middlegame", "opening"):
                     room.start_type = body["start_type"]
@@ -1597,6 +1757,7 @@ class Handler(BaseHTTPRequestHandler):
                 p.move_uci = m.to_uci()
                 p.move_san = room.board.san(m)
                 p.locked = True
+                p.locked_at = now
                 p.locked_clock_ms = p.clock_ms
                 p.haunted_at_lock = [g.pid for g in room._ghosts_on(p.pid)]
                 room._check_snap()
@@ -1700,6 +1861,22 @@ class Handler(BaseHTTPRequestHandler):
                 msg = room.cards_call(p, now)
                 if msg:
                     self._send_json({"error": msg}, HTTPStatus.BAD_REQUEST)
+                    return
+
+            elif path == "/api/dof":
+                choice = str(body.get("choice") or "")
+                if room.phase == "dof_first":
+                    if p.pid != room.dof_faster_pid or choice not in ("show", "double"):
+                        self._send_json({"error": "Not your choice right now."}, HTTPStatus.FORBIDDEN)
+                        return
+                    room._resolve_dof_first(now, choice)
+                elif room.phase == "dof_second":
+                    if p.pid != room.dof_slower_pid or choice not in ("call", "fold"):
+                        self._send_json({"error": "Not your choice right now."}, HTTPStatus.FORBIDDEN)
+                        return
+                    room._resolve_dof_second(now, choice)
+                else:
+                    self._send_json({"error": "Not in Double-or-Fold phase."}, HTTPStatus.CONFLICT)
                     return
 
             elif path == "/api/pull":
